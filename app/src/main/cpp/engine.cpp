@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include "physics.h"
+#include "spatial_schedule.h"
 
 namespace {
 void check(VkResult r,const char* what){if(r!=VK_SUCCESS)throw std::runtime_error(std::string(what)+" ("+std::to_string(r)+")");}
@@ -49,6 +50,14 @@ public:
     VkDescriptorSet set=VK_NULL_HANDLE;
     VkPipelineLayout layout=VK_NULL_HANDLE;
     VkPipeline compute=VK_NULL_HANDLE, graphics=VK_NULL_HANDLE;
+    VkDescriptorSetLayout spatialLayout=VK_NULL_HANDLE;
+    VkDescriptorPool spatialPool=VK_NULL_HANDLE;
+    VkDescriptorSet spatialSet=VK_NULL_HANDLE;
+    VkPipelineLayout spatialPL=VK_NULL_HANDLE;
+    VkPipeline spatial=VK_NULL_HANDLE;
+    std::array<Buffer,7> spatialBuffers{}; // key ping-pong, offsets, ranges, moments, state, backup
+    uint32_t frameSerial=0;
+    bool spatialActive() const {return params.count>8192;}
     impact::Params params;
     float time=0,h=.16f;
     bool depthReady=false, running=false, swapDirty=false;
@@ -142,19 +151,56 @@ public:
         VkResult r=vkCreateComputePipelines(device,VK_NULL_HANDLE,1,&pc,nullptr,&compute);vkDestroyShaderModule(device,s,nullptr);check(r,"compute pipeline");
         reset(params);
     }
+    void releaseSpatialBuffers(){for(auto& b:spatialBuffers)if(b.b)destroyBuffer(b);}
+    void prepareSpatial(){
+        VkPhysicalDeviceProperties prop{};vkGetPhysicalDeviceProperties(phys,&prop);
+        auto& lim=prop.limits;
+        if(lim.maxPerStageDescriptorStorageBuffers<impact::spatialBindingCount||lim.maxDescriptorSetStorageBuffers<impact::spatialBindingCount||
+           lim.maxComputeWorkGroupCount[0]<4096||lim.maxComputeWorkGroupSize[0]<64||lim.maxStorageBufferRange<params.count*sizeof(impact::Particle))
+            throw std::runtime_error("This GPU cannot fit the scalable solver buffers");
+        if(!spatial){
+            std::array<VkDescriptorSetLayoutBinding,impact::spatialBindingCount> bindings{};
+            for(uint32_t i=0;i<bindings.size();i++)bindings[i]={i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+            VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};sl.bindingCount=bindings.size();sl.pBindings=bindings.data();
+            check(vkCreateDescriptorSetLayout(device,&sl,nullptr,&spatialLayout),"spatial descriptor layout");
+            VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,impact::spatialBindingCount};
+            VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pool.maxSets=1;pool.poolSizeCount=1;pool.pPoolSizes=&ps;
+            check(vkCreateDescriptorPool(device,&pool,nullptr,&spatialPool),"spatial descriptor pool");
+            VkDescriptorSetAllocateInfo sa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};sa.descriptorPool=spatialPool;sa.descriptorSetCount=1;sa.pSetLayouts=&spatialLayout;
+            check(vkAllocateDescriptorSets(device,&sa,&spatialSet),"spatial descriptor set");
+            VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(impact::SpatialPush)};
+            VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pl.setLayoutCount=1;pl.pSetLayouts=&spatialLayout;pl.pushConstantRangeCount=1;pl.pPushConstantRanges=&pc;
+            check(vkCreatePipelineLayout(device,&pl,nullptr,&spatialPL),"spatial pipeline layout");
+            VkShaderModule s=shader("spatial.comp");VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};cp.layout=spatialPL;
+            cp.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_COMPUTE_BIT,s,"main",nullptr};
+            VkResult r=vkCreateComputePipelines(device,VK_NULL_HANDLE,1,&cp,nullptr,&spatial);vkDestroyShaderModule(device,s,nullptr);check(r,"spatial compute pipeline");
+        }
+        const uint32_t count=params.count;
+        const std::array<VkDeviceSize,7> sizes{8ull*count,8ull*count,64ull*impact::blocks(count),8ull*impact::spatialCells,
+            16ull*impact::spatialNodes,sizeof(impact::SpatialState),VkDeviceSize(count)*sizeof(impact::Particle)};
+        for(size_t i=0;i<sizes.size();i++)spatialBuffers[i]=makeBuffer(sizes[i],VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,i==5);
+        std::memset(spatialBuffers[5].map,0,sizeof(impact::SpatialState));
+        std::array<VkDescriptorBufferInfo,impact::spatialBindingCount> infos{};
+        infos[0]={particles.b,0,VK_WHOLE_SIZE};for(uint32_t i=1;i<=6;i++)infos[i]={spatialBuffers[i-1].b,0,VK_WHOLE_SIZE};
+        infos[7]={forces.b,0,VK_WHOLE_SIZE};infos[8]={spatialBuffers[6].b,0,VK_WHOLE_SIZE};
+        std::array<VkWriteDescriptorSet,impact::spatialBindingCount> w{};
+        for(uint32_t i=0;i<w.size();i++){w[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};w[i].dstSet=spatialSet;w[i].dstBinding=i;w[i].descriptorCount=1;w[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w[i].pBufferInfo=&infos[i];}
+        vkUpdateDescriptorSets(device,w.size(),w.data(),0,nullptr);
+    }
     void reset(impact::Params p){
         if(!device){params=p;return;}
-        p.count=std::clamp(p.count,256u,8192u);params=p;running=false;time=0;
+        p.count=std::clamp(p.count,256u,250000u);params=p;running=false;time=0;frameSerial=0;error.clear();
         check(vkDeviceWaitIdle(device),"wait reset");
         auto scene=impact::makeScene(params);
         h=std::cbrt(4.19f/float(params.count))*1.3f;
-        if(particles.b)destroyBuffer(particles);if(forces.b)destroyBuffer(forces);
+        releaseSpatialBuffers();if(particles.b)destroyBuffer(particles);if(forces.b)destroyBuffer(forces);
         particles=makeBuffer(scene.size()*sizeof(impact::Particle),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,true);
         forces=makeBuffer(scene.size()*sizeof(impact::V4),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,false);
         std::memcpy(particles.map,scene.data(),scene.size()*sizeof(impact::Particle));
         VkDescriptorBufferInfo infos[2]={{particles.b,0,scene.size()*sizeof(impact::Particle)},{forces.b,0,scene.size()*sizeof(impact::V4)}};
         VkWriteDescriptorSet w[2]{};for(uint32_t i=0;i<2;i++){w[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};w[i].dstSet=set;w[i].dstBinding=i;w[i].descriptorCount=1;w[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w[i].pBufferInfo=&infos[i];}
         vkUpdateDescriptorSets(device,2,w,0,nullptr);
+        if(spatialActive())prepareSpatial();
     }
     void destroySwap(){
         if(!device)return;vkDeviceWaitIdle(device);
@@ -216,7 +262,11 @@ public:
     }
     void shutdown(){
         detach();if(device){
-            destroyBuffer(particles);destroyBuffer(forces);
+            releaseSpatialBuffers();destroyBuffer(particles);destroyBuffer(forces);
+            if(spatial)vkDestroyPipeline(device,spatial,nullptr);
+            if(spatialPL)vkDestroyPipelineLayout(device,spatialPL,nullptr);
+            if(spatialPool)vkDestroyDescriptorPool(device,spatialPool,nullptr);
+            if(spatialLayout)vkDestroyDescriptorSetLayout(device,spatialLayout,nullptr);
             if(compute)vkDestroyPipeline(device,compute,nullptr);
             if(layout)vkDestroyPipelineLayout(device,layout,nullptr);
             if(setPool)vkDestroyDescriptorPool(device,setPool,nullptr);
@@ -241,12 +291,28 @@ public:
         }
         time+=dt;
     }
+    void scalableStep(){
+        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,spatial);
+        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,spatialPL,0,1,&spatialSet,0,nullptr);
+        auto dispatch=[&](uint32_t stage,uint32_t gx,uint32_t shift,uint32_t level){
+            // Shared radius scales with the particle resolution; the solver
+            // may reduce it further to satisfy the neighbor budget.
+            const impact::SpatialPush pc{params.count,impact::blocks(params.count),stage,shift,level,.4f,h*.20f,h};
+            vkCmdPushConstants(cmd,spatialPL,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(pc),&pc);
+            vkCmdDispatch(cmd,gx,1,1);
+            memBarrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT);
+        };
+        impact::spatialStep(params.count,dispatch);
+        memBarrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_HOST_READ_BIT);
+    }
     float draw(bool active,float yaw,float pitch,float zoom,int view,int thermal){
         if(!surface||!device)return time;
         if(swapDirty||!swap)createSwap();
         if(!swap)return time;
         check(vkWaitForFences(device,1,&fence,VK_TRUE,UINT64_MAX),"frame fence");
-        uint32_t i;VkResult rr=vkAcquireNextImageKHR(device,swap,UINT64_MAX,acquired,VK_NULL_HANDLE,&i);
+        uint32_t i;VkResult rr=vkAcquireNextImageKHR(device,swap,100000000ull,acquired,VK_NULL_HANDLE,&i);
+        if(rr==VK_TIMEOUT||rr==VK_NOT_READY)return time;
         if(rr==VK_ERROR_OUT_OF_DATE_KHR){swapDirty=true;return time;}
         if(rr!=VK_SUCCESS&&rr!=VK_SUBOPTIMAL_KHR)check(rr,"acquire");
         check(vkResetFences(device,1,&fence),"reset fence");check(vkResetCommandBuffer(cmd,0),"reset command");
@@ -254,7 +320,14 @@ public:
         memBarrier(VK_PIPELINE_STAGE_2_HOST_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_HOST_WRITE_BIT|VK_ACCESS_2_SHADER_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT);
         // Serious thermal state pauses rather than guessing the temperature.
-        if(active&&thermal<4){int iterations=thermal>=3?1:2;for(int k=0;k<iterations;k++)step(.002f);}
+        bool updatedSpatial=false;
+        ++frameSerial;
+        if(active&&thermal<4){
+            if(spatialActive()){
+                // One adaptive step per render, dropping cadence at serious thermal status.
+                if(thermal<3||(frameSerial&1u)==0u){scalableStep();updatedSpatial=true;}
+            }else{int iterations=thermal>=3?1:2;for(int k=0;k<iterations;k++)step(.002f);}
+        }
         imageBarrier(images[i],VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_2_NONE,0,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
         imageBarrier(depth,VK_IMAGE_ASPECT_DEPTH_BIT,depthReady?VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
             depthReady?(VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT):VK_PIPELINE_STAGE_2_NONE,depthReady?VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT:0,VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);depthReady=true;
@@ -272,7 +345,13 @@ public:
         VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};present.waitSemaphoreCount=1;present.pWaitSemaphores=&rendered;present.swapchainCount=1;present.pSwapchains=&swap;present.pImageIndices=&i;
         rr=vkQueuePresentKHR(queue,&present);if(rr==VK_ERROR_OUT_OF_DATE_KHR||rr==VK_SUBOPTIMAL_KHR)swapDirty=true;else check(rr,"present");
         // One frame in flight for the first verification build; present semaphore reuse is safe.
-        check(vkQueueWaitIdle(queue),"wait presentation");return time;
+        check(vkQueueWaitIdle(queue),"wait presentation");
+        if(updatedSpatial){
+            impact::SpatialState state{};std::memcpy(&state,spatialBuffers[5].map,sizeof(state));
+            time=state.stepData[0];
+            if(state.control[0]!=0u)error=(state.control[0]&2u)?"Neighbor budget exceeded; last complete state preserved":"Numerical step refused; last complete state preserved";else error.clear();
+        }
+        return time;
     }
 };
 Engine* get(jlong p){return reinterpret_cast<Engine*>(p);}
@@ -284,3 +363,5 @@ extern "C" JNIEXPORT void JNICALL Java_com_issisx_theiadot_Native_detach(JNIEnv*
 extern "C" JNIEXPORT void JNICALL Java_com_issisx_theiadot_Native_destroy(JNIEnv*,jobject,jlong p){delete get(p);}
 extern "C" JNIEXPORT void JNICALL Java_com_issisx_theiadot_Native_reset(JNIEnv* env,jobject,jlong p,jint n,jfloat angle,jfloat speed,jfloat ratio,jfloat core,jint seed,jfloat spin){try{get(p)->reset({uint32_t(n),angle,speed,ratio,core,uint32_t(seed),spin});}catch(const std::exception& e){fail(env,e);}}
 extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_frame(JNIEnv* env,jobject,jlong p,jboolean run,jfloat yaw,jfloat pitch,jfloat zoom,jint view,jint heat){try{return get(p)->draw(run,yaw,pitch,zoom,view,heat);}catch(const std::exception& e){fail(env,e);return 0;}}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_issisx_theiadot_Native_frameError(JNIEnv* env,jobject,jlong p){auto& error=get(p)->error;return error.empty()?nullptr:env->NewStringUTF(error.c_str());}

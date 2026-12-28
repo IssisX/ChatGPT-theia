@@ -15,3 +15,10 @@ This is a fresh implementation, not a branch or a copy of the other Theia reposi
 4. Preview geometry, free presets, measured classification, aiming and all requested views/effects, with raw particles always available. Spectacle sourced from matter.
 5. Compressed exact-state replay, branching, saved runs/migration and resilience; signed in-place update preserves runs and settings.
 6. UI fold/cover/half-fold tests, screenshot tour, physical diagnosis and refinement. No untested hardware performance claims.
+
+
+## 0.2.0 scalable solver milestone
+- The stable 18-bit Morton radix index, implicit hierarchical mass tree, exact neighbor occupancy, provisional SPH and adaptive shared KDK step execute on Vulkan. The exact small-run solver remains available.
+- Standalone software Vulkan observed 250,000 particles, 130 sampled exact comparisons (0.3159% RMS and 2.5608% worst relative gravity error), an entire adaptive KDK step, and exact preservation of the prior particle state when a concentrated cluster exceeded the 256-neighbor budget.
+- GPU dispatch uses sorted neighboring invocations; shared group expansion is not implemented yet. Dense particles may force a smaller shared smoothing radius, and if the cap is still exceeded the step is refused rather than silently losing neighbors. This is a provisional SPH baseline, not a measured multiphase EOS.
+- This milestone connects the same tested stage schedule to Android and offers 32k, 100k and 250k modes. Actual Adreno speed, thermal behavior, and long-run energy/momentum conservation still need measurement on the Fold.

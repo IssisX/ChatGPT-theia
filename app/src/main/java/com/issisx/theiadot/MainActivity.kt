@@ -44,6 +44,7 @@ internal object Native {
     external fun destroy(p: Long)
     external fun reset(p: Long, n: Int, angle: Float, speed: Float, ratio: Float, core: Float, seed: Int, spin: Float)
     external fun frame(p: Long, running: Boolean, yaw: Float, pitch: Float, zoom: Float, view: Int, heat: Int): Float
+    external fun frameError(p: Long): String?
 }
 data class ImpactSetup(val count: Int=4096, val angle: Float=45f,val speed: Float=1.1f,val ratio:Float=.12f,val core:Float=.31f,val seed:Int=17,val spin:Float=0f)
 data class FrameStatus(val time:Float=0f,val fps:Float=0f,val ready:Boolean=false,val error:String?=null)
@@ -86,13 +87,15 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
             try{
                 if(foreground){
                     lastTime=Native.frame(ptr,running,yaw,pitch,zoom,view,thermal)
+                    val refusal=Native.frameError(ptr)
+                    if(refusal!=null)running=false
                     count++
                     val now=android.os.SystemClock.elapsedRealtime()
                     if(now-lastReport>=350){
                         val fps=if(lastReport==0L)0f else count*1000f/(now-lastReport)
                         count=0;lastReport=now
                         val t=lastTime
-                        main.post{status(FrameStatus(t,fps,true,null))}
+                        main.post{status(FrameStatus(t,fps,true,refusal))}
                     }
                 }
                 handler.postDelayed(this,if(foreground) 8L else 250L)
@@ -122,7 +125,7 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
         setup=p; running=false
         handler.removeCallbacksAndMessages(previewToken)
         handler.postAtTime({
-            if(ptr!=0L&&!stopped)try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);lastTime=0f;main.post{status(FrameStatus(0f,0f,attached,null))}}catch(t:Throwable){reportFailure(t)}
+            if(ptr!=0L&&!stopped)try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);failure=null;lastTime=0f;handler.removeCallbacks(loop);if(attached)handler.post(loop);main.post{status(FrameStatus(0f,0f,attached,null))}}catch(t:Throwable){reportFailure(t)}
         },previewToken,android.os.SystemClock.uptimeMillis()+100)
     }
     private val previewToken=Any()
@@ -193,7 +196,7 @@ class MainActivity:ComponentActivity(){
                         AndroidView(factory={VulkanView(it,sim)},modifier=Modifier.fillMaxSize())
                         Column(Modifier.align(Alignment.TopStart).padding(18.dp)){
                             Text("THEIA",fontSize=13.sp,fontWeight=FontWeight.Bold,letterSpacing=5.sp,color=Muted)
-                            Text(if(frame.error!=null)"GPU unavailable" else if(playing)"LIVE IMPACT" else if(frame.time>0)"PAUSED" else "APPROACH",fontSize=25.sp,fontWeight=FontWeight.SemiBold,color=Ink)
+                            Text(if(frame.error!=null)if(frame.ready)"SIMULATION PAUSED" else "GPU unavailable" else if(playing)"LIVE IMPACT" else if(frame.time>0)"PAUSED" else "APPROACH",fontSize=25.sp,fontWeight=FontWeight.SemiBold,color=Ink)
                             Text(if(frame.error!=null)frame.error.orEmpty() else if(frame.ready)"%.1f min    ·    %d frames/s".format(frame.time*805/60,frame.fps.roundToInt()) else "Starting Vulkan…",fontSize=12.sp,color=Muted)
                         }
                         Text("Drag to orbit  ·  Pinch to zoom",Modifier.align(Alignment.BottomStart).padding(14.dp),fontSize=11.sp,color=Muted)
@@ -204,7 +207,7 @@ class MainActivity:ComponentActivity(){
                     Column(mod.background(Background).padding(horizontal=18.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(9.dp)){
                         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween){
                             Text("IMPACT INSTRUMENT",fontSize=11.sp,letterSpacing=2.sp,color=Muted)
-                            Text("0.1.0 · Reference solver",fontSize=10.sp,color=Muted)
+                            Text("0.2.0 · "+(if(setup.count>8192)"Tree solver" else "Reference solver"),fontSize=10.sp,color=Muted)
                         }
                         Button(enabled=frame.ready,onClick={
                             if(playing){sim.pause();playing=false}else{sim.start();playing=true;dirty=true}
@@ -236,11 +239,15 @@ class MainActivity:ComponentActivity(){
                             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(7.dp)){
                                 listOf(2048,4096,8192).forEach{n->FilterChip(selected=setup.count==n,onClick={change(setup.copy(count=n))},label={Text("%,d".format(n))},modifier=Modifier.weight(1f))}
                             }
+                            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(7.dp)){
+                                listOf(32000,100000,250000).forEach{n->FilterChip(selected=setup.count==n,onClick={change(setup.copy(count=n))},label={Text("%,d".format(n))},modifier=Modifier.weight(1f))}
+                            }
+                            if(setup.count>8192)Text("Tree gravity · adaptive step · 250k tested on software Vulkan; phone speed not proven.",fontSize=11.sp,color=Muted)
                             OutlinedButton(onClick={change(setup.copy(seed=setup.seed+1))},modifier=Modifier.fillMaxWidth()){Text("New seed ${setup.seed}")}
                         }else{
-                            Text("Exact pairwise GPU reference · ${setup.count} particles",color=Muted,fontSize=12.sp)
+                            Text((if(setup.count>8192)"GPU tree solver" else "Exact pairwise GPU reference")+" · ${setup.count} particles",color=Muted,fontSize=12.sp)
                         }
-                        Text("Thermal pressure law is provisional. Tree gravity, measured rock EOS, replay and 250k verification are not in this initial build.",fontSize=11.sp,color=Muted)
+                        Text("Thermal pressure law is provisional. Measured rock EOS, replay and physical Fold performance are not proven.",fontSize=11.sp,color=Muted)
                         Spacer(Modifier.height(14.dp))
                     }
                 }

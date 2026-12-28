@@ -28,6 +28,12 @@ jobs:
           spirv-val --target-env vulkan1.0 /tmp/solver.spv
           g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_solver_test.cpp app/src/main/cpp/physics.cpp -lvulkan -o /tmp/vulkan-test
           /tmp/vulkan-test /tmp/solver.spv
+      - name: Verify 250k spatial gravity and adaptive SPH step
+        run: |
+          glslc --target-env=vulkan1.0 app/src/main/shaders/spatial.comp -o /tmp/spatial.spv
+          spirv-val --target-env vulkan1.0 /tmp/spatial.spv
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_spatial_test.cpp app/src/main/cpp/physics.cpp -lvulkan -o /tmp/spatial-test
+          /tmp/spatial-test /tmp/spatial.spv
   android:
     runs-on: ubuntu-latest
     steps:
