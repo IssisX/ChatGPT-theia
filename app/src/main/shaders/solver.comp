@@ -1,0 +1,52 @@
+#version 450
+// Exact small-run GPU reference, not the 250k tree solver.
+layout(local_size_x=64) in;
+struct Particle { vec4 pos; vec4 vel; vec4 therm; vec4 home; };
+layout(std430,set=0,binding=0) buffer Particles { Particle p[]; };
+layout(std430,set=0,binding=1) buffer Forces { vec4 accel[]; };
+layout(push_constant) uniform Push { uint n; uint stage; float dt; float h; float soft; float cooling; float spare; float spare2; } pc;
+const float PI=3.141592653589793;
+float kernel(float r) {
+    float q=r/pc.h, f=q<1.?1.-1.5*q*q+.75*q*q*q:q<2.?.25*pow(max(2.-q,0.),3.):0.;
+    return f/(PI*pc.h*pc.h*pc.h);
+}
+float grad(float r) {
+    float q=r/pc.h, f=q<1.?(-3.*q+2.25*q*q):q<2.?(-.75*pow(max(2.-q,0.),2.)):0.;
+    return f/(PI*pc.h*pc.h*pc.h*pc.h);
+}
+void main() {
+    uint i=gl_GlobalInvocationID.x;if(i>=pc.n)return;
+    vec3 x=p[i].pos.xyz;
+    if(pc.stage==0u){
+        float rho=0.;
+        for(uint j=0u;j<pc.n;j++)rho+=p[j].pos.w*kernel(length(x-p[j].pos.xyz));
+        rho=max(rho,1e-5);
+        // Provisional Tait-like compressible fluid: measured EOS not yet integrated.
+        float rest=mix(.18,.36,p[i].therm.w);
+        float press=max(.045*rest*(pow(max(rho/rest,0.),2.)-1.),0.);
+        p[i].therm.x=rho;p[i].therm.y=press;
+    } else if(pc.stage==1u){
+        vec3 a=vec3(0);float heating=0.;
+        float rhoi=max(p[i].therm.x,1e-5), pi=p[i].therm.y;
+        for(uint j=0u;j<pc.n;j++){
+            if(i==j)continue;
+            vec3 d=x-p[j].pos.xyz;float r2=dot(d,d),r=sqrt(r2), rr=r2+pc.soft*pc.soft;
+            a-=p[j].pos.w*d*(inversesqrt(rr)/rr);
+            if(r<2.*pc.h&&r>1e-6){
+                float rhoj=max(p[j].therm.x,1e-5), pj=p[j].therm.y;
+                vec3 dv=p[i].vel.xyz-p[j].vel.xyz, g=d*(grad(r)/r);
+                float mu=dot(dv,d), vis=mu<0.?(-.08*pc.h*mu/(r2+.01*pc.h*pc.h))/(.5*(rhoi+rhoj)):0.;
+                a-=p[j].pos.w*(pi/(rhoi*rhoi)+pj/(rhoj*rhoj)+vis)*g;
+                heating+=.5*p[j].pos.w*max(vis*dot(dv,g),0.);
+            }
+        }
+        accel[i]=vec4(a,heating);
+    } else if(pc.stage==2u){
+        p[i].vel.xyz+=accel[i].xyz*(.5*pc.dt);
+        p[i].pos.xyz+=p[i].vel.xyz*pc.dt;
+    } else {
+        p[i].vel.xyz+=accel[i].xyz*(.5*pc.dt);
+        p[i].vel.w=max(.001,p[i].vel.w+pc.dt*(accel[i].w-pc.cooling*p[i].vel.w));
+        p[i].therm.z=clamp(p[i].vel.w*150000.,100.,50000.);
+    }
+}

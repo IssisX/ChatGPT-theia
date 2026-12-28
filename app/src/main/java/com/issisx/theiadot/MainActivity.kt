@@ -1,0 +1,263 @@
+package com.issisx.theiadot
+
+import android.app.Activity
+import android.content.Context
+import android.content.res.AssetManager
+import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.os.PowerManager
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+internal object Native {
+    init { System.loadLibrary("theia") }
+    external fun create(assets: AssetManager): Long
+    external fun attach(p: Long, surface: Surface)
+    external fun detach(p: Long)
+    external fun destroy(p: Long)
+    external fun reset(p: Long, n: Int, angle: Float, speed: Float, ratio: Float, core: Float, seed: Int, spin: Float)
+    external fun frame(p: Long, running: Boolean, yaw: Float, pitch: Float, zoom: Float, view: Int, heat: Int): Float
+}
+data class ImpactSetup(val count: Int=4096, val angle: Float=45f,val speed: Float=1.1f,val ratio:Float=.12f,val core:Float=.31f,val seed:Int=17,val spin:Float=0f)
+data class FrameStatus(val time:Float=0f,val fps:Float=0f,val ready:Boolean=false,val error:String?=null)
+
+private class Simulation(context:Context, private val status:(FrameStatus)->Unit) {
+    private val app=context.applicationContext
+    private val worker=HandlerThread("Theia-Vulkan").apply{start()}
+    private val handler=Handler(worker.looper)
+    private val main=Handler(Looper.getMainLooper())
+    private var ptr=0L
+    private var attached=false
+    private var stopped=false
+    @Volatile var running=false
+    @Volatile var yaw=.08f
+    @Volatile var pitch=.17f
+    @Volatile var zoom=7.8f
+    @Volatile var view=0
+    @Volatile var thermal=0
+    @Volatile var foreground=true
+    @Volatile var setup=ImpactSetup()
+    private var lastReport=0L
+    private var count=0
+    private var lastTime=0f
+    private var failure:String?=null
+    private val pm=app.getSystemService(Context.POWER_SERVICE) as PowerManager
+    private val listener=PowerManager.OnThermalStatusChangedListener{thermal=it}
+    init{
+        thermal=pm.currentThermalStatus
+        pm.addThermalStatusListener(listener)
+        handler.post{try{ptr=Native.create(app.assets)}catch(t:Throwable){reportFailure(t)}}
+    }
+    private fun reportFailure(t:Throwable){
+        failure=t.message ?: t.javaClass.simpleName
+        running=false
+        main.post{status(FrameStatus(lastTime,0f,false,failure))}
+    }
+    private val loop=object:Runnable{
+        override fun run(){
+            if(stopped||!attached||ptr==0L)return
+            try{
+                if(foreground){
+                    lastTime=Native.frame(ptr,running,yaw,pitch,zoom,view,thermal)
+                    count++
+                    val now=android.os.SystemClock.elapsedRealtime()
+                    if(now-lastReport>=350){
+                        val fps=if(lastReport==0L)0f else count*1000f/(now-lastReport)
+                        count=0;lastReport=now
+                        val t=lastTime
+                        main.post{status(FrameStatus(t,fps,true,null))}
+                    }
+                }
+                handler.postDelayed(this,if(foreground) 8L else 250L)
+            }catch(t:Throwable){reportFailure(t)}
+        }
+    }
+    fun surface(s:Surface){
+        handler.post{
+            if(stopped||ptr==0L)return@post
+            try{
+                handler.removeCallbacks(loop)
+                // First attach builds compute and applies setup; subsequent attaches preserve GPU particle state.
+                Native.attach(ptr,s)
+                attached=true;failure=null;lastReport=0L
+                handler.post(loop)
+            }catch(t:Throwable){reportFailure(t)}
+        }
+    }
+    fun detach(){
+        val complete=CountDownLatch(1)
+        handler.post{
+            try{attached=false;handler.removeCallbacks(loop);if(ptr!=0L)Native.detach(ptr)}finally{complete.countDown()}
+        }
+        complete.await(2,TimeUnit.SECONDS)
+    }
+    fun preview(p:ImpactSetup){
+        setup=p; running=false
+        handler.removeCallbacksAndMessages(previewToken)
+        handler.postAtTime({
+            if(ptr!=0L&&!stopped)try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);lastTime=0f;main.post{status(FrameStatus(0f,0f,attached,null))}}catch(t:Throwable){reportFailure(t)}
+        },previewToken,android.os.SystemClock.uptimeMillis()+100)
+    }
+    private val previewToken=Any()
+    fun start(){
+        handler.post{
+            if(attached&&failure==null){
+                // Never start before a pending preview has been applied.
+                handler.removeCallbacksAndMessages(previewToken)
+                if(lastTime==0f){val p=setup;try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin)}catch(t:Throwable){reportFailure(t);return@post}}
+                running=true
+            }
+        }
+    }
+    fun pause(){running=false}
+    fun close(){
+        running=false;pm.removeThermalStatusListener(listener)
+        handler.post{stopped=true;handler.removeCallbacksAndMessages(null);if(ptr!=0L){Native.destroy(ptr);ptr=0};worker.quitSafely()}
+    }
+}
+private class VulkanView(context:Context, val sim:Simulation):SurfaceView(context), SurfaceHolder.Callback {
+    private var lastX=0f;private var lastY=0f
+    private val scale=ScaleGestureDetector(context,object:ScaleGestureDetector.SimpleOnScaleGestureListener(){
+        override fun onScale(detector:ScaleGestureDetector):Boolean{
+            sim.zoom=(sim.zoom/detector.scaleFactor).coerceIn(1.8f,35f);return true
+        }
+    })
+    init{holder.addCallback(this);isClickable=true}
+    override fun surfaceCreated(holder:SurfaceHolder){sim.surface(holder.surface)}
+    override fun surfaceChanged(holder:SurfaceHolder,format:Int,width:Int,height:Int){ /* Vulkan detects swapchain resize. */ }
+    override fun surfaceDestroyed(holder:SurfaceHolder){sim.detach()}
+    override fun onTouchEvent(event:MotionEvent):Boolean{
+        scale.onTouchEvent(event)
+        if(event.actionMasked==MotionEvent.ACTION_DOWN){lastX=event.x;lastY=event.y;return true}
+        if(event.actionMasked==MotionEvent.ACTION_MOVE){
+            if(!scale.isInProgress&&event.pointerCount==1){sim.yaw+=(event.x-lastX)*.006f;sim.pitch=(sim.pitch+(event.y-lastY)*.006f).coerceIn(-1.45f,1.45f)}
+            lastX=event.x;lastY=event.y
+        }
+        return true
+    }
+}
+private val Ink=Color(0xFFE1E7EC)
+private val Muted=Color(0xFF91A0AA)
+private val Accent=Color(0xFFFFA65C)
+private val Field=Color(0xFF151C23)
+private val Background=Color(0xFF05070A)
+
+class MainActivity:ComponentActivity(){
+    private lateinit var sim:Simulation
+    private var frame by mutableStateOf(FrameStatus())
+    private var playing by mutableStateOf(false)
+    override fun onCreate(savedInstanceState:Bundle?){
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        sim=Simulation(this){frame=it;if(it.error!=null)playing=false}
+        val pref=getSharedPreferences("theia_settings",Context.MODE_PRIVATE)
+        val initial=ImpactSetup(pref.getInt("count",4096),pref.getFloat("angle",45f),pref.getFloat("speed",1.1f),pref.getFloat("ratio",.12f),pref.getFloat("core",.31f),pref.getInt("seed",17),pref.getFloat("spin",0f))
+        sim.preview(initial)
+        setContent{
+            MaterialTheme(colorScheme=darkColorScheme(primary=Accent,background=Background,surface=Field,onBackground=Ink,onSurface=Ink)){
+                var setup by remember{mutableStateOf(initial)}
+                var showControls by remember{mutableStateOf(true)}
+                var view by remember{mutableIntStateOf(0)}
+                var dirty by remember{mutableStateOf(false)}
+                fun change(p:ImpactSetup){setup=p;dirty=false;sim.preview(p);playing=false
+                    pref.edit().putInt("count",p.count).putFloat("angle",p.angle).putFloat("speed",p.speed).putFloat("ratio",p.ratio).putFloat("core",p.core).putInt("seed",p.seed).putFloat("spin",p.spin).apply()}
+                val picture:@Composable (Modifier)->Unit={mod->
+                    Box(mod.background(Background)){
+                        AndroidView(factory={VulkanView(it,sim)},modifier=Modifier.fillMaxSize())
+                        Column(Modifier.align(Alignment.TopStart).padding(18.dp)){
+                            Text("THEIA",fontSize=13.sp,fontWeight=FontWeight.Bold,letterSpacing=5.sp,color=Muted)
+                            Text(if(frame.error!=null)"GPU unavailable" else if(playing)"LIVE IMPACT" else if(frame.time>0)"PAUSED" else "APPROACH",fontSize=25.sp,fontWeight=FontWeight.SemiBold,color=Ink)
+                            Text(if(frame.error!=null)frame.error.orEmpty() else if(frame.ready)"%.1f min    ·    %d frames/s".format(frame.time*805/60,frame.fps.roundToInt()) else "Starting Vulkan…",fontSize=12.sp,color=Muted)
+                        }
+                        Text("Drag to orbit  ·  Pinch to zoom",Modifier.align(Alignment.BottomStart).padding(14.dp),fontSize=11.sp,color=Muted)
+                        TextButton(onClick={showControls=!showControls},modifier=Modifier.align(Alignment.TopEnd).padding(8.dp)){Text(if(showControls)"Hide controls" else "Controls",color=Ink)}
+                    }
+                }
+                val controls:@Composable (Modifier)->Unit={mod->
+                    Column(mod.background(Background).padding(horizontal=18.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(9.dp)){
+                        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween){
+                            Text("IMPACT INSTRUMENT",fontSize=11.sp,letterSpacing=2.sp,color=Muted)
+                            Text("0.1.0 · Reference solver",fontSize=10.sp,color=Muted)
+                        }
+                        Button(enabled=frame.ready,onClick={
+                            if(playing){sim.pause();playing=false}else{sim.start();playing=true;dirty=true}
+                        },modifier=Modifier.fillMaxWidth().height(50.dp),colors=ButtonDefaults.buttonColors(containerColor=Accent,contentColor=Background)){
+                            Text(if(playing)"PAUSE" else if(frame.time>0)"RESUME" else "START",fontSize=18.sp,fontWeight=FontWeight.Bold)
+                        }
+                        if(frame.time>0||dirty)OutlinedButton(onClick={change(setup)},modifier=Modifier.fillMaxWidth()){Text("New crash")}
+                        Text("View",color=Muted,fontSize=11.sp)
+                        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(5.dp)){
+                            listOf("Heat","Material","Speed","Phase").forEachIndexed{i,name->
+                                FilterChip(selected=view==i,onClick={view=i;sim.view=i},label={Text(name,fontSize=11.sp)},modifier=Modifier.weight(1f))
+                            }
+                        }
+                        if(!playing&&frame.time==0f&&!dirty){
+                            Text("Approach presets",fontSize=14.sp,fontWeight=FontWeight.Medium,color=Ink)
+                            listOf("Moon-forming candidate" to ImpactSetup(setup.count,45f,1.08f,.12f,.31f,setup.seed,0f),
+                                   "Glancing impact" to ImpactSetup(setup.count,70f,1.3f,.15f,.31f,setup.seed,0f),
+                                   "Head-on" to ImpactSetup(setup.count,0f,1.1f,.12f,.31f,setup.seed,0f)).forEach{(name,parameters)->
+                                OutlinedButton(onClick={change(parameters)},modifier=Modifier.fillMaxWidth()){Text(name)}
+                            }
+                            Text("Presets describe input, not verified moon outcomes.",fontSize=11.sp,color=Muted)
+                            Setting("Impact angle","%.0f°".format(setup.angle),setup.angle,0f..85f){change(setup.copy(angle=it))}
+                            val mph=setup.speed*sqrt(2*(1+setup.ratio)/(1+Math.cbrt(setup.ratio.toDouble()))).toFloat()*17694f
+                            Setting("Contact speed","%,.0f mph".format(mph),setup.speed,.75f..2f){change(setup.copy(speed=it))}
+                            Setting("Mass ratio","%.2f".format(setup.ratio),setup.ratio,.03f..1f){change(setup.copy(ratio=it))}
+                            Setting("Iron core","%.0f%%".format(setup.core*100),setup.core,.10f..0.65f){change(setup.copy(core=it))}
+                            Setting("Spin","%.2f".format(setup.spin),setup.spin,-0.6f..0.6f){change(setup.copy(spin=it))}
+                            Text("Particle count",fontSize=12.sp,color=Muted)
+                            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(7.dp)){
+                                listOf(2048,4096,8192).forEach{n->FilterChip(selected=setup.count==n,onClick={change(setup.copy(count=n))},label={Text("%,d".format(n))},modifier=Modifier.weight(1f))}
+                            }
+                            OutlinedButton(onClick={change(setup.copy(seed=setup.seed+1))},modifier=Modifier.fillMaxWidth()){Text("New seed ${setup.seed}")}
+                        }else{
+                            Text("Exact pairwise GPU reference · ${setup.count} particles",color=Muted,fontSize=12.sp)
+                        }
+                        Text("Thermal pressure law is provisional. Tree gravity, measured rock EOS, replay and 250k verification are not in this initial build.",fontSize=11.sp,color=Muted)
+                        Spacer(Modifier.height(14.dp))
+                    }
+                }
+                BoxWithConstraints(Modifier.fillMaxSize().background(Background).safeDrawingPadding()){
+                    if(maxWidth>maxHeight&&showControls)Row(Modifier.fillMaxSize()){picture(Modifier.weight(1f).fillMaxHeight());controls(Modifier.width(306.dp).fillMaxHeight())}
+                    else Column(Modifier.fillMaxSize()){picture(Modifier.fillMaxWidth().weight(if(showControls)1.2f else 1f));if(showControls)controls(Modifier.fillMaxWidth().weight(1f))}
+                }
+            }
+        }
+    }
+    override fun onPause(){super.onPause();sim.foreground=false;sim.pause();playing=false}
+    override fun onResume(){super.onResume();if(::sim.isInitialized)sim.foreground=true}
+    override fun onDestroy(){sim.close();super.onDestroy()}
+}
+@Composable private fun Setting(label:String,value:String,current:Float,range:ClosedFloatingPointRange<Float>,change:(Float)->Unit){
+    Column{
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){Text(label,fontSize=13.sp,color=Ink);Text(value,fontSize=13.sp,color=Accent)}
+        Slider(value=current,onValueChange=change,valueRange=range)
+    }
+}
