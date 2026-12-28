@@ -63,20 +63,20 @@ int main(int argc,char** argv){
         check(vkAllocateMemory(device,&ma,nullptr,&b.memory));check(vkBindBufferMemory(device,b.buffer,b.memory,0));check(vkMapMemory(device,b.memory,0,size,0,&b.data));return b;
     };
     constexpr uint32_t capacity=250000,cells=262144,nodes=299593,maxGroups=(capacity+63)/64;
-    assert(prop.limits.maxPerStageDescriptorStorageBuffers>=8);
+    assert(prop.limits.maxPerStageDescriptorStorageBuffers>=9);
     assert(prop.limits.maxComputeWorkGroupCount[0]>=4096);
     assert(prop.limits.maxStorageBufferRange>=capacity*sizeof(impact::Particle));
-    std::array<Buf,8> buffers{
+    std::array<Buf,9> buffers{
         buffer(capacity*sizeof(impact::Particle)),buffer(capacity*8),buffer(capacity*8),
-        buffer(maxGroups*16*4),buffer(cells*8),buffer(nodes*16),buffer(64),buffer(capacity*16)};
-    VkDescriptorSetLayoutBinding bindings[8]{};
-    for(uint32_t i=0;i<8;i++)bindings[i]={i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
-    VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};sl.bindingCount=8;sl.pBindings=bindings;VkDescriptorSetLayout setLayout{};check(vkCreateDescriptorSetLayout(device,&sl,nullptr,&setLayout));
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,8};VkDescriptorPoolCreateInfo pd{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pd.maxSets=1;pd.poolSizeCount=1;pd.pPoolSizes=&ps;VkDescriptorPool pool{};check(vkCreateDescriptorPool(device,&pd,nullptr,&pool));
+        buffer(maxGroups*16*4),buffer(cells*8),buffer(nodes*16),buffer(96),buffer(capacity*16),buffer(capacity*sizeof(impact::Particle))};
+    VkDescriptorSetLayoutBinding bindings[9]{};
+    for(uint32_t i=0;i<9;i++)bindings[i]={i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+    VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};sl.bindingCount=9;sl.pBindings=bindings;VkDescriptorSetLayout setLayout{};check(vkCreateDescriptorSetLayout(device,&sl,nullptr,&setLayout));
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,9};VkDescriptorPoolCreateInfo pd{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pd.maxSets=1;pd.poolSizeCount=1;pd.pPoolSizes=&ps;VkDescriptorPool pool{};check(vkCreateDescriptorPool(device,&pd,nullptr,&pool));
     VkDescriptorSetAllocateInfo sa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};sa.descriptorPool=pool;sa.descriptorSetCount=1;sa.pSetLayouts=&setLayout;VkDescriptorSet set{};check(vkAllocateDescriptorSets(device,&sa,&set));
-    VkDescriptorBufferInfo infos[8]{};VkWriteDescriptorSet w[8]{};
-    for(uint32_t i=0;i<8;i++){infos[i]={buffers[i].buffer,0,VK_WHOLE_SIZE};w[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;w[i].dstSet=set;w[i].dstBinding=i;w[i].descriptorCount=1;w[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w[i].pBufferInfo=&infos[i];}
-    vkUpdateDescriptorSets(device,8,w,0,nullptr);
+    VkDescriptorBufferInfo infos[9]{};VkWriteDescriptorSet w[9]{};
+    for(uint32_t i=0;i<9;i++){infos[i]={buffers[i].buffer,0,VK_WHOLE_SIZE};w[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;w[i].dstSet=set;w[i].dstBinding=i;w[i].descriptorCount=1;w[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w[i].pBufferInfo=&infos[i];}
+    vkUpdateDescriptorSets(device,9,w,0,nullptr);
     VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(Push)};VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};li.setLayoutCount=1;li.pSetLayouts=&setLayout;li.pushConstantRangeCount=1;li.pPushConstantRanges=&pc;VkPipelineLayout layout{};check(vkCreatePipelineLayout(device,&li,nullptr,&layout));
     std::ifstream in(argv[1],std::ios::binary|std::ios::ate);assert(in);auto bytes=in.tellg();assert(bytes>0&&bytes%4==0);std::vector<uint32_t> spv(size_t(bytes)/4);in.seekg(0);in.read(reinterpret_cast<char*>(spv.data()),bytes);assert(in);
     VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};sm.codeSize=size_t(bytes);sm.pCode=spv.data();VkShaderModule shader{};check(vkCreateShaderModule(device,&sm,nullptr,&shader));
@@ -86,15 +86,16 @@ int main(int argc,char** argv){
     auto barrier=[&](VkPipelineStageFlags2 src,VkAccessFlags2 a,VkPipelineStageFlags2 dst,VkAccessFlags2 b){VkMemoryBarrier2 m{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};m.srcStageMask=src;m.srcAccessMask=a;m.dstStageMask=dst;m.dstAccessMask=b;VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};dep.memoryBarrierCount=1;dep.pMemoryBarriers=&m;vkCmdPipelineBarrier2(cmd,&dep);};
     constexpr float theta=.4f,soft=.02f;
     struct Pair {uint32_t code,index;};
-    struct Global {uint32_t lo[4],hi[4];float domain[4];uint32_t status[4];};
-    auto run=[&](const std::vector<impact::Particle>& scene,float h,bool bad=false){
+    struct Global {uint32_t lo[4],hi[4];float domain[4];uint32_t status[4];float stepData[4];uint32_t control[4];};
+    auto run=[&](const std::vector<impact::Particle>& scene,float h,bool bad=false,bool integrate=false,bool reject=false){
         uint32_t count=uint32_t(scene.size()),groups=(count+63)/64;
         std::memcpy(buffers[0].data,scene.data(),count*sizeof(scene[0]));
         // Deliberately dirty all reused buffers. A stage may not rely on
         // their initially being zeroed by a driver.
         std::memset(buffers[1].data,0xA5,count*8);std::memset(buffers[2].data,0xA5,count*8);
         std::memset(buffers[3].data,0xA5,groups*16*4);std::memset(buffers[4].data,0xA5,cells*8);
-        std::memset(buffers[5].data,0xA5,nodes*16);std::memset(buffers[6].data,0xA5,64);
+        std::memset(buffers[5].data,0xA5,nodes*16);std::memset(buffers[6].data,0xA5,96);std::memset(buffers[8].data,0xA5,count*sizeof(scene[0]));
+        if(integrate)static_cast<Global*>(buffers[6].data)->stepData[0]=0;
         auto* out=static_cast<impact::V4*>(buffers[7].data);for(uint32_t i=0;i<count;i++)out[i]={NAN,NAN,NAN,NAN};
         check(vkResetCommandBuffer(cmd,0));VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};check(vkBeginCommandBuffer(cmd,&begin));
         barrier(VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_HOST_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT);
@@ -104,17 +105,46 @@ int main(int argc,char** argv){
             vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p);vkCmdDispatch(cmd,gx,1,1);
             barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT);
         };
-        stage(0,1);stage(1,groups);stage(2,1);stage(3,groups);
-        for(uint32_t shift=0;shift<20;shift+=4){stage(4,groups,shift);stage(5,1,shift);stage(6,groups,shift);}
-        stage(7,cells/64);stage(8,groups);stage(9,cells/64);
-        for(int level=5;level>=0;level--)stage(10,((1u<<(3*level))+63)/64,0,level);
-        stage(11,groups);stage(12,groups);
+        auto tree=[&]{
+            stage(0,1);stage(1,groups);stage(2,1);stage(3,groups);
+            for(uint32_t shift=0;shift<20;shift+=4){stage(4,groups,shift);stage(5,1,shift);stage(6,groups,shift);}
+            stage(7,cells/64);stage(8,groups);stage(9,cells/64);
+            for(int level=5;level>=0;level--)stage(10,((1u<<(3*level))+63)/64,0,level);
+            stage(11,groups);
+        };
+        auto fluid=[&](uint32_t half){
+            tree();
+            for(int retry=0;retry<3;retry++){stage(12,groups,0,1);stage(13,1);}
+            stage(12,groups,0,1);stage(14,1);stage(15,groups);stage(16,groups);stage(17,1,0,half);
+        };
+        if(integrate){
+            stage(20,1);stage(21,groups);
+            fluid(0);stage(18,groups);stage(22,1);
+            fluid(1);stage(19,groups);stage(23,1);stage(24,groups);
+        }else{tree();stage(12,groups);}
         barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_HOST_READ_BIT);
         check(vkEndCommandBuffer(cmd));VkSubmitInfo s{VK_STRUCTURE_TYPE_SUBMIT_INFO};s.commandBufferCount=1;s.pCommandBuffers=&cmd;
         auto start=std::chrono::steady_clock::now();check(vkQueueSubmit(queue,1,&s,VK_NULL_HANDLE));check(vkQueueWaitIdle(queue));
         double seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
         auto gl=static_cast<const Global*>(buffers[6].data);
         std::vector<impact::V4> results(out,out+count);
+        if(integrate){
+            auto final=static_cast<const impact::Particle*>(buffers[0].data);
+            if(reject){
+                assert(gl->control[0]!=0&&gl->stepData[0]==0);
+                assert(std::memcmp(final,scene.data(),count*sizeof(scene[0]))==0);
+                std::cout<<"PASS: neighbor cap refusal preserves the complete pre-step snapshot"<<std::endl;
+                return results;
+            }
+            assert(gl->control[0]==0&&gl->stepData[0]>0&&gl->stepData[0]<=.0021f&&gl->control[1]<=256);
+            for(uint32_t i=0;i<count;i++){
+                std::array<float,16> raw{};std::memcpy(raw.data(),&final[i],sizeof(final[i]));for(float v:raw)assert(std::isfinite(v));
+                assert(final[i].pos.w==scene[i].pos.w&&std::memcmp(&final[i].home,&scene[i].home,16)==0);
+            }
+            assert(std::memcmp(final,scene.data(),count*sizeof(scene[0]))!=0);
+            std::cout<<count<<" particle adaptive KDK step: time "<<gl->stepData[0]<<", smoothing "<<gl->stepData[2]<<", max neighbors "<<gl->control[1]<<", software Vulkan "<<seconds<<"s"<<std::endl;
+            return results;
+        }
         if(bad){assert(gl->lo[3]!=0);for(auto v:results)assert(v.x==0&&v.y==0&&v.z==0);return results;}
         assert(gl->lo[3]==0&&gl->status[0]==0);
         assert(gl->domain[3]>0&&std::isfinite(gl->domain[3]));
@@ -158,7 +188,10 @@ int main(int argc,char** argv){
     for(auto& p:cluster){p.pos.x=p.pos.y=p.pos.z=0;}
     auto c=run(cluster,.01f);for(auto a:c)assert(a.x==0&&a.y==0&&a.z==0&&a.w==64);
     cluster[0].pos.x=NAN;run(cluster,.01f,true);
-    params.count=capacity;run(impact::makeScene(params),.04f);
+    params.count=4097;run(impact::makeScene(params),.10f,false,true);
+    params.count=300;auto dense=impact::makeScene(params);for(auto& v:dense)v.pos.x=v.pos.y=v.pos.z=0.;
+    run(dense,.01f,false,true,true);
+    params.count=capacity;auto large=impact::makeScene(params);run(large,.04f);run(large,.04f,false,true);
     vkDestroyCommandPool(device,cmdpool,nullptr);vkDestroyPipeline(device,pipeline,nullptr);vkDestroyShaderModule(device,shader,nullptr);vkDestroyPipelineLayout(device,layout,nullptr);vkDestroyDescriptorPool(device,pool,nullptr);vkDestroyDescriptorSetLayout(device,setLayout,nullptr);
     for(auto b:buffers){vkUnmapMemory(device,b.memory);vkDestroyBuffer(device,b.buffer,nullptr);vkFreeMemory(device,b.memory,nullptr);}
     vkDestroyDevice(device,nullptr);destroyDebug(instance,messenger,nullptr);vkDestroyInstance(instance,nullptr);

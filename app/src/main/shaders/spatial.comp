@@ -1,6 +1,6 @@
 #version 450
 // Deterministic spatial index and implicit octree on the GPU.
-// 64^3 Morton cells; 299593 nodes; 8 storage buffers; no float atomics.
+// 64^3 Morton cells; 299593 nodes; 9 storage buffers; no float atomics.
 // Stage order: clear bounds, bounds reduction, domain, keys,
 // five stable radix passes, ranges, leaf moments, six parent levels,
 // force traversal. Neighbor occupancy gate uses the same index.
@@ -9,14 +9,15 @@ const uint CELLS=262144u;
 const uint LEVELS=6u;
 const uint NODES=299593u;
 struct Particle { vec4 pos; vec4 vel; vec4 therm; vec4 home; };
-layout(std430,set=0,binding=0) readonly buffer Particles { Particle p[]; };
+layout(std430,set=0,binding=0) buffer Particles { Particle p[]; };
 layout(std430,set=0,binding=1) buffer KeysA { uvec2 a[]; };
 layout(std430,set=0,binding=2) buffer KeysB { uvec2 b[]; };
 layout(std430,set=0,binding=3) buffer Radix { uint offsets[]; };
 layout(std430,set=0,binding=4) buffer Ranges { uvec2 ranges[]; };
 layout(std430,set=0,binding=5) buffer MassTree { vec4 moments[]; }; // center of mass.xyz, mass
-layout(std430,set=0,binding=6) buffer Global { uvec4 low; uvec4 high; vec4 domain; uvec4 status; }; // low.w: invalid input, high.w: max neighbor count, status.x: traversal errors
+layout(std430,set=0,binding=6) buffer Global { uvec4 low; uvec4 high; vec4 domain; uvec4 status; vec4 stepData; uvec4 control; }; // low.w: invalid input, high.w: max neighbor count, status.x: traversal errors
 layout(std430,set=0,binding=7) buffer Results { vec4 result[]; }; // accel.xyz, neighbor count
+layout(std430,set=0,binding=8) buffer Backup { Particle saved[]; };
 layout(push_constant) uniform Push { uint n;uint groups;uint stage;uint shift;uint level;float theta;float soft;float h; } pc;
 shared vec3 mins[64],maxs[64];
 shared uint bins[16],digits[64];
@@ -41,10 +42,21 @@ void forceFrom(inout vec3 force,vec3 d,float mass){
     float q=dot(d,d)+pc.soft*pc.soft;
     force+=mass*d*(inversesqrt(q)/q);
 }
+const uint NEIGHBOR_CAP=256u;
+const float PI=3.141592653589793;
+float kernel(float r,float h){
+    float q=r/h,f=q<1.?1.-1.5*q*q+.75*q*q*q:q<2.?.25*pow(max(2.-q,0.),3.):0.;
+    return f/(PI*h*h*h);
+}
+float grad(float r,float h){
+    float q=r/h,f=q<1.?(-3.*q+2.25*q*q):q<2.?(-.75*pow(max(2.-q,0.),2.)):0.;
+    return f/(PI*h*h*h*h);
+}
+bool badVec(vec3 v){return any(isnan(v))||any(isinf(v));}
 void main(){
     uint i=gl_GlobalInvocationID.x,lane=gl_LocalInvocationID.x,g=gl_WorkGroupID.x;
     if(pc.stage==0u){
-        if(i==0u){low=uvec4(sentinel,sentinel,sentinel,0);high=uvec4(0);domain=vec4(0,0,0,1);status=uvec4(0);}
+        if(i==0u){low=uvec4(sentinel,sentinel,sentinel,0);high=uvec4(0);domain=vec4(0,0,0,1);status=uvec4(0);control.z=0u;}
     }else if(pc.stage==1u){
         vec3 x=vec3(0);
         bool valid=i<pc.n;
@@ -95,13 +107,13 @@ void main(){
     }else if(pc.stage==11u){
         if(i>=pc.n)return;
         if(low.w!=0u){result[i]=vec4(0);return;}
-        vec3 x=p[i].pos.xyz;uint key=morton(cellAt(x));
+        uint target=b[i].y;vec3 x=p[target].pos.xyz;uint key=b[i].x;
         // A depth-six DFS has at most 1+7*6 pending siblings.
         uvec2 todo[43];uint size=1u;todo[0]=uvec2(0,0);vec3 force=vec3(0);
         while(size>0u){
             uvec2 node=todo[--size];uint prefix=node.x,level=node.y;
             vec4 m=moments[offsetAt(level)+prefix];if(m.w<=0.)continue;
-            if(level==LEVELS){uvec2 span=ranges[prefix];for(uint k=span.x;k<span.y;k++){uint j=b[k].y;if(j!=i)forceFrom(force,p[j].pos.xyz-x,p[j].pos.w);}continue;}
+            if(level==LEVELS){uvec2 span=ranges[prefix];for(uint k=span.x;k<span.y;k++){uint j=b[k].y;if(j!=target)forceFrom(force,p[j].pos.xyz-x,p[j].pos.w);}continue;}
             float width=2.*domain.w/float(1u<<level);
             vec3 center=domain.xyz-vec3(domain.w)+(vec3(unmorton(prefix,level))+.5)*width;
             bool owns=(key>>(3u*(LEVELS-level)))==prefix;
@@ -109,15 +121,106 @@ void main(){
             for(uint k=0u;k<8u;k++){if(size>=43u){atomicOr(status.x,2u);break;}todo[size++]=uvec2(8u*prefix+k,level+1u);}
         }
         if(any(isnan(force))||any(isinf(force))){atomicOr(status.x,4u);force=vec3(0);}
-        result[i]=vec4(force,0.);
+        result[target]=vec4(force,0.);
     }else if(pc.stage==12u){
-        if(i>=pc.n||low.w!=0u)return;
+        if(i>=pc.n||low.w!=0u||(pc.level==1u&&control.z==1u))return;
         // Same range index for the SPH density/force stages. Report a
         // cap violation instead of truncating a list or dropping mass.
-        vec3 x=p[i].pos.xyz;float reach=2.*pc.h;ivec3 from=ivec3(cellAt(x-vec3(reach))),to=ivec3(cellAt(x+vec3(reach)));
+        uint target=b[i].y;vec3 x=p[target].pos.xyz;float reach=2.*(pc.level==1u?stepData.z:pc.h);ivec3 from=ivec3(cellAt(x-vec3(reach))),to=ivec3(cellAt(x+vec3(reach)));
         uint count=0u;
         for(int z=from.z;z<=to.z;z++)for(int y=from.y;y<=to.y;y++)for(int xx=from.x;xx<=to.x;xx++){
-            uvec2 span=ranges[morton(uvec3(xx,y,z))];for(uint k=span.x;k<span.y;k++){uint j=b[k].y;vec3 d=p[j].pos.xyz-x;if(j!=i&&dot(d,d)<reach*reach)++count;}}
-        result[i].w=float(count);atomicMax(high.w,count);
+            uvec2 span=ranges[morton(uvec3(xx,y,z))];for(uint k=span.x;k<span.y;k++){uint j=b[k].y;vec3 d=p[j].pos.xyz-x;if(j!=target&&dot(d,d)<reach*reach)++count;}}
+        result[target].w=float(count);atomicMax(high.w,count);
+    }else if(pc.stage==13u){
+        // Retry at a smaller shared kernel radius if a dense region exceeds
+        // the work cap. Never truncate a particle list or silently drop mass.
+        if(i==0u){
+            if(control.z==0u){
+                if(high.w>NEIGHBOR_CAP){stepData.z=max(1e-4,stepData.z*min(.9,pow(192./float(high.w),1./3.)));high.w=0u;}
+                else control.z=1u;
+            }
+        }
+    }else if(pc.stage==14u){
+        if(i==0u){
+            if(low.w!=0u||status.x!=0u)control.x|=1u;
+            if(high.w>NEIGHBOR_CAP)control.x|=2u;
+            control.y=high.w;
+        }
+    }else if(pc.stage==15u){
+        if(i>=pc.n||control.x!=0u)return;
+        uint target=b[i].y;vec3 x=p[target].pos.xyz;float h=stepData.z,reach=2.*h;
+        ivec3 from=ivec3(cellAt(x-vec3(reach))),to=ivec3(cellAt(x+vec3(reach)));
+        float rho=0.;
+        for(int z=from.z;z<=to.z;z++)for(int y=from.y;y<=to.y;y++)for(int xx=from.x;xx<=to.x;xx++){
+            uvec2 span=ranges[morton(uvec3(xx,y,z))];
+            for(uint k=span.x;k<span.y;k++){uint j=b[k].y;rho+=p[j].pos.w*kernel(length(x-p[j].pos.xyz),h);}
+        }
+        rho=max(rho,1e-5);
+        // Provisional pressure law shared with the exact reference. A measured
+        // multiphase EOS has not been integrated or claimed yet.
+        float rest=mix(.18,.36,p[target].therm.w);
+        p[target].therm.x=rho;p[target].therm.y=max(.045*rest*(pow(max(rho/rest,0.),2.)-1.),0.);
+    }else if(pc.stage==16u){
+        if(control.x!=0u)return;
+        vec3 metric=vec3(0);
+        if(i<pc.n){
+            uint target=b[i].y;vec3 x=p[target].pos.xyz,accel=result[target].xyz;float heat=0.,h=stepData.z,reach=2.*h;
+            float rhoi=max(p[target].therm.x,1e-5),pi=p[target].therm.y;
+            ivec3 from=ivec3(cellAt(x-vec3(reach))),to=ivec3(cellAt(x+vec3(reach)));
+            for(int z=from.z;z<=to.z;z++)for(int y=from.y;y<=to.y;y++)for(int xx=from.x;xx<=to.x;xx++){
+                uvec2 span=ranges[morton(uvec3(xx,y,z))];
+                for(uint k=span.x;k<span.y;k++){
+                    uint j=b[k].y;if(j==target)continue;
+                    vec3 d=x-p[j].pos.xyz;float r2=dot(d,d),r=sqrt(r2);
+                    if(r>=reach||r<=1e-6)continue;
+                    float rhoj=max(p[j].therm.x,1e-5),pj=p[j].therm.y;
+                    vec3 dv=p[target].vel.xyz-p[j].vel.xyz,g=d*(grad(r,h)/r);
+                    float mu=dot(dv,d),vis=mu<0.?(-.08*h*mu/(r2+.01*h*h))/(.5*(rhoi+rhoj)):0.;
+                    accel-=p[j].pos.w*(pi/(rhoi*rhoi)+pj/(rhoj*rhoj)+vis)*g;
+                    heat+=.5*p[j].pos.w*max(vis*dot(dv,g),0.);
+                }
+            }
+            if(badVec(accel)||isnan(heat)||isinf(heat)||badVec(p[target].vel.xyz))atomicOr(status.x,8u);
+            else {metric=vec3(length(accel),length(p[target].vel.xyz),0.);if(badVec(metric))atomicOr(status.x,8u);}
+            result[target]=vec4(accel,heat);
+        }
+        maxs[lane]=metric;barrier();
+        for(uint s=32u;s>0u;s>>=1u){if(lane<s)maxs[lane]=max(maxs[lane],maxs[lane+s]);barrier();}
+        if(lane==0u){atomicMax(status.y,floatBitsToUint(maxs[0].x));atomicMax(status.z,floatBitsToUint(maxs[0].y));}
+    }else if(pc.stage==17u){
+        if(i==0u){
+            if(status.x!=0u)control.x|=4u;
+            if(pc.level==0u&&control.x==0u){
+                float acc=max(uintBitsToFloat(status.y),1e-8),speed=max(uintBitsToFloat(status.z),1e-8);
+                stepData.y=min(.002,min(.25*sqrt(stepData.z/acc),.25*stepData.z/(speed+.5)));
+                if(isnan(stepData.y)||isinf(stepData.y)||stepData.y<=0.)control.x|=4u;
+            }
+        }
+    }else if(pc.stage==18u){
+        if(i>=pc.n||control.x!=0u)return;
+        p[i].vel.xyz+=result[i].xyz*(.5*stepData.y);
+        p[i].pos.xyz+=p[i].vel.xyz*stepData.y;
+        if(badVec(p[i].pos.xyz)||badVec(p[i].vel.xyz))atomicOr(status.x,16u);
+    }else if(pc.stage==19u){
+        if(i>=pc.n||control.x!=0u)return;
+        p[i].vel.xyz+=result[i].xyz*(.5*stepData.y);
+        p[i].vel.w=max(.001,p[i].vel.w+stepData.y*(result[i].w-.0001*p[i].vel.w));
+        p[i].therm.z=clamp(p[i].vel.w*150000.,100.,50000.);
+        if(badVec(p[i].vel.xyz)||isnan(p[i].vel.w)||isinf(p[i].vel.w))atomicOr(status.x,16u);
+    }else if(pc.stage==20u){
+        if(i==0u){stepData.y=0.;stepData.z=pc.h;control=uvec4(0);}
+    }else if(pc.stage==21u){
+        if(i<pc.n)saved[i]=p[i];
+    }else if(pc.stage==22u){
+        // Promote drift failure before the second tree rebuild clears status.
+        if(i==0u&&status.x!=0u)control.x|=4u;
+    }else if(pc.stage==23u){
+        if(i==0u){
+            if(status.x!=0u)control.x|=4u;
+            if(control.x==0u)stepData.x+=stepData.y;
+        }
+    }else if(pc.stage==24u){
+        // A refused step leaves exactly the previous state, not a half kick.
+        if(i<pc.n&&control.x!=0u)p[i]=saved[i];
     }
 }
