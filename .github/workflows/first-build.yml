@@ -14,6 +14,18 @@ jobs:
         run: |
           g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/physics_test.cpp app/src/main/cpp/physics.cpp -o /tmp/physics-test
           /tmp/physics-test
+  gpu-validation:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CPU Vulkan and validation layers
+        run: sudo apt-get update && sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers glslc spirv-tools
+      - name: Execute actual solver with synchronization validation
+        run: |
+          glslc --target-env=vulkan1.0 app/src/main/shaders/solver.comp -o /tmp/solver.spv
+          spirv-val --target-env vulkan1.0 /tmp/solver.spv
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_solver_test.cpp app/src/main/cpp/physics.cpp -lvulkan -o /tmp/vulkan-test
+          /tmp/vulkan-test /tmp/solver.spv
   android:
     runs-on: ubuntu-latest
     steps:
