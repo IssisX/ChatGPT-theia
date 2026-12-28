@@ -1,0 +1,23 @@
+name: Scalable spatial compute validation
+on:
+  push:
+    branches: [gpu-spatial]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CPU Vulkan and validation layers
+        run: sudo apt-get update && sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers glslc spirv-tools
+      - name: Compile and validate spatial shader
+        run: |
+          glslc --target-env=vulkan1.0 app/src/main/shaders/spatial.comp -o /tmp/spatial.spv
+          spirv-val --target-env vulkan1.0 /tmp/spatial.spv
+      - name: Execute GPU spatial pipeline and compare exact gravity and neighbors
+        run: |
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_spatial_test.cpp app/src/main/cpp/physics.cpp -lvulkan -o /tmp/spatial-test
+          /tmp/spatial-test /tmp/spatial.spv
