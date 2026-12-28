@@ -16,6 +16,10 @@ android {
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild { cmake { cppFlags += "-std=c++20" } }
     }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
     buildFeatures { compose = true }
     externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
     signingConfigs {
@@ -31,6 +35,11 @@ android {
     }
     buildTypes {
         getByName("release") { if (!System.getenv("THEIA_KEYSTORE").isNullOrBlank()) signingConfig = signingConfigs.getByName("persistent"); isMinifyEnabled = false }
+    }
+}
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
 }
 dependencies {
