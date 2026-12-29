@@ -394,10 +394,11 @@ class MainActivity:ComponentActivity(){
                         runMessage?.let{Text(it,fontSize=11.sp,color=Muted)}
                         Text("View",color=Muted,fontSize=11.sp)
                         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(5.dp)){
-                            listOf("Heat","Material","Speed","Heat band").forEachIndexed{i,name->
+                            listOf("Surface","Material","Speed","Heat band").forEachIndexed{i,name->
                                 FilterChip(selected=view==i,onClick={view=i;sim.view=i},label={Text(name,fontSize=11.sp)},modifier=Modifier.weight(1f))
                             }
                         }
+                        FilterChip(selected=view==4,onClick={view=4;sim.view=4},label={Text("Bare particles",fontSize=11.sp)})
                         if(!playing&&frame.time==0f&&!dirty&&!runBusy&&!frame.replay.active){
                             Text("Approach presets",fontSize=14.sp,fontWeight=FontWeight.Medium,color=Ink)
                             listOf("Moon-forming candidate" to ImpactSetup(setup.count,45f,1.08f,.12f,.31f,setup.seed,0f),

@@ -22,6 +22,7 @@ int main(int argc,char**argv){
     assert(loaded.info.params.seed==s.params.seed&&loaded.info.params.massRatio==s.params.massRatio&&loaded.info.time==s.time&&loaded.info.view==s.view&&loaded.info.zoom==s.zoom);
     assert(std::memcmp(s.baseline,loaded.info.baseline,16)==0&&std::memcmp(s.diagnostics,loaded.info.diagnostics,16)==0&&std::memcmp(s.diagnosticMeta,loaded.info.diagnosticMeta,16)==0);
     auto size=std::filesystem::file_size(file);
+    auto rawFile=dir/"raw.theia";auto rawInfo=s;rawInfo.view=4;saveSnapshot(rawFile,rawInfo,p);assert(loadSnapshot(rawFile).info.view==4);
     std::cout<<"250,000-particle exact snapshot: "<<size<<" bytes compressed from "<<p.size()*sizeof(Particle)<<'\n';
     // A failed replacement must leave the existing valid run readable.
     p[0].pos.x=NAN;bool bad=false;try{saveSnapshot(file,s,p);}catch(const std::exception&){bad=true;}assert(bad);

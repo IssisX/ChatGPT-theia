@@ -31,3 +31,9 @@ Live tree-estimated energy/angular vector drift and exact compressed saved-run s
 
 ## 0.4.0 diagnostics and exact saved runs
 Live approximate tree energy and angular vector drift use the same tree gravity potential as the solver, with a guarded zero-reference case. Compressed saved runs preserve exact particle state and camera/settings. The 250k host round-trip and the bit-exact next GPU step after file reopening were verified. Physical phone proof remains outstanding.
+
+## 0.5.0 replay
+A bounded compressed ring captures actual complete GPU states; interpolation is purely visual. Branching restores an exact recorded state without importing interpolated particles. Saved files retain exact frames, not full replay history. Software Vulkan and Android compilation passed, but physical Fold testing remains outstanding.
+
+## Surface rendering candidate
+A separate high-dynamic-range material buffer and sphere-corrected depth come from the same particles, then a screen-space normal is estimated across a bounded local footprint. No background pixels become matter. Density controls the visible sample size; the Surface and Bare particles views show the same simulation. This is a screen-space surface approximation, not a mesh, physical relief, atmosphere, vapor, or a separate physics model.
