@@ -8,6 +8,7 @@
 #include "run_snapshot.h"
 #include <unistd.h>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cstring>
 #include <fstream>
@@ -31,6 +32,8 @@ using Push=impact::SpatialPush;
 struct Buf {VkBuffer buffer{};VkDeviceMemory memory{};void* data{};};
 int main(int argc,char** argv){
     if(argc!=3&&argc!=4) return 2;
+    const bool encounters=argc==4&&std::string(argv[3])=="encounters";
+    const bool parity=argc==4&&std::string(argv[3])=="parity";
     const bool continuity=argc==4&&std::string(argv[3])=="continuity";
     const bool impactPicture=argc==4&&std::string(argv[3])=="impact-picture";
     const bool impactRun=impactPicture||(argc==4&&std::string(argv[3])=="impact");
@@ -216,6 +219,38 @@ int main(int argc,char** argv){
         }
         if(query)vkDestroyQueryPool(device,query,nullptr);else std::cout<<"Timestamp unavailable on this device\n";
         std::cout<<"PASS exact parallel radix prefixes, including uneven chunks and full 250k capacity\n";
+    }else if(parity){
+        params.count=250000;params.seed=17;
+        auto scene=impact::profileScene(params,eos,impact::hydrostaticPlanet(eos,1,params.core),impact::hydrostaticPlanet(eos,params.massRatio,params.core)).particles;
+        const float h=std::cbrt(4.19f/params.count)*1.3f;
+        run(scene,h,false,true,false,false,true);
+        std::ofstream out("parity-particles.bin",std::ios::binary);
+        out.write(reinterpret_cast<const char*>(buffers[0].data),scene.size()*sizeof(scene[0]));
+        // Include actual accepted clock, conservation and material state, but
+        // exclude the new encounter-only diagnostics from the comparison.
+        out.write(reinterpret_cast<const char*>(buffers[6].data),160);assert(out);
+    }else if(encounters){
+        std::vector<impact::Particle> scene(256);const float h=.04f,m=1e-6f,rho=m/(3.14159265f*h*h*h);
+        auto gas=eos.rhoTemperature(impact::Material::Rock,rho,10000.f);assert(gas.inRange);
+        for(uint32_t i=0;i<scene.size();i++){
+            auto& p=scene[i];p.pos={float(i%8),float(i/8%8),float(i/64),m};
+            p.vel.w=gas.u;p.therm={rho,gas.pressure,gas.temperature,0};p.home.w=0;
+        }
+        scene[1].pos={.02f,0,0,m};
+        run(scene,h,false,true);auto state=static_cast<Global*>(buffers[6].data);
+        assert(state->encounter[3]==0); // same-origin neighbors never qualify
+        scene[1].home.w=1;
+        run(scene,h,false,true,false,true);assert(state->encounter[3]==1&&std::bit_cast<float>(state->encounter[2])==state->stepData[0]);
+        float first=std::bit_cast<float>(state->encounter[2]);
+        run(scene,h,false,true,false,true);assert(state->encounter[3]==1&&std::bit_cast<float>(state->encounter[2])==first);
+        // A distinct origin sample outside one h is not a close encounter.
+        scene[1].pos.x=1.f;
+        run(scene,h,false,true,false,true);assert(state->encounter[3]==1&&state->encounter[0]==0);
+        // Simulate a known separated interval, then another actual close pair.
+        state->stepData[0]=std::bit_cast<float>(state->encounter[1])+.06f;
+        scene[1].pos.x=.02f;
+        run(scene,h,false,true,false,true);assert(state->encounter[3]==2&&std::bit_cast<float>(state->encounter[2])==state->stepData[0]);
+        std::cout<<"PASS actual GPU cross-origin close encounters, same-origin exclusion, continuous contact one bookmark, rearmed after separation\n";
     }else if(settling){
         // A solitary planet has no incoming impact energy. Measure artificial
         // motion, thermal change and expansion for almost two dynamical times.
@@ -281,6 +316,10 @@ int main(int argc,char** argv){
         }
         std::cout<<"IMPACT RESULT time "<<lastTime*805.468/60<<" min, contact "<<contact*805.468/60<<" min, worst corrected energy drift "<<100*worstEnergy<<"%, angular "<<100*worstAngular<<"%, peak temperature "<<peak<<" K\n";
         assert(contact>0&&lastTime-contact>.3&&worstEnergy<.05&&worstAngular<.02);
+        const auto* state=static_cast<const Global*>(buffers[6].data);
+        float observed=std::bit_cast<float>(state->encounter[2]);
+        assert(state->encounter[3]>0&&observed>0&&observed<=lastTime);
+        std::cout<<"Accepted GPU close encounter at "<<observed*805.468/60<<" min; "<<state->encounter[3]<<" episodes\n";
         if(impactPicture){
             std::ofstream capture("impact-picture.bin",std::ios::binary);
             float t=float(lastTime);uint32_t n=uint32_t(scene.size());

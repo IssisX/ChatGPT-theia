@@ -11,7 +11,7 @@ namespace impact {
 struct ReplayFrame {
     SnapshotInfo info;
     std::vector<uint8_t> compressed;
-    uint32_t checksum=0;
+    uint32_t checksum=0;bool bookmark=false;
     std::shared_ptr<const ClumpReport> analysis;
     size_t storedBytes() const {return compressed.capacity()+(analysis?analysis->bytes():0);}
 };
@@ -30,9 +30,10 @@ public:
     ReplayRing(const ReplayRing&)=delete;
     ReplayRing& operator=(const ReplayRing&)=delete;
     bool record(const SnapshotInfo& info,std::span<const Particle> particles);
-    void reset();
+    void reset(uint32_t knownEncounterCount=0);
     void truncateAfter(float time);
     [[nodiscard]] ReplayRange range() const;
+    [[nodiscard]] std::vector<float> bookmarks() const; // event time, recorded frame time pairs
     [[nodiscard]] ReplayBracket bracket(float time) const;
     [[nodiscard]] std::shared_ptr<const ClumpReport> latestAnalysis(float time) const;
     [[nodiscard]] bool waitIdle(); // explicit test/flush boundary, never in a render loop
@@ -41,6 +42,7 @@ private:
     struct Work {uint64_t epoch;SnapshotInfo info;std::vector<Particle> particles;bool analyze=false;};
     size_t budget_,maxFrames_,bytes_=0;
     uint64_t epoch_=0;
+    uint32_t seenEncounters_=0;
     bool analyze_=false;float lastAnalysisAttempt_=-1;
     mutable std::mutex mutex_;
     std::condition_variable cv_;

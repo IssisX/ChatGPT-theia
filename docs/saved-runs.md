@@ -1,4 +1,4 @@
-# Exact saved simulation runs (formats 1–3)
+# Exact saved simulation runs (formats 1–4)
 
 Saved runs are compressed gzip streams in the app's private files directory. The v1 header is 32 little-endian 32-bit words, magic TUR1 (0x31525554), then schema version, particle count and unsigned seed. It explicitly stores setup floats, simulation time and base kernel length, contact speed, conservation baseline/current values and validity/scales, camera and view, raw payload size and three zero-reserved words. Float values are IEEE binary32 bit patterns. The payload is the exact 64-byte particle state, not screenshot data.
 
@@ -15,3 +15,5 @@ Playback does not touch the live particle storage. Graphics binds the two bracke
 The ring is transient; saved run files survive APK updates. Continuous replay history on disk, automatic impact bookmarks and background execution remain separate milestones.
 
 Format 3 stores the camera’s approach-centered world X target in the previously reserved final header word. Version 1 and 2 load with target zero, preserving their original camera convention and exact particle data. Format 3 uses the same 80-byte particle and diagnostic records as version 2.
+
+Format 4 appends three 32-bit words after the fixed 32-word header and before particles: last measured contact time, current encounter start time, and encounter episode count. Versions 1–3 default these to zero and keep every particle byte. Reopening starts a new bounded replay ring without inventing old bookmark frames; subsequent encounter episodes continue from the persisted measurement. The ring favors retained encounter frames and the newest two exact frames within its existing hard byte/frame limits. Long gaps are interpolated and clearly named in the replay screen.

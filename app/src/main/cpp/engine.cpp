@@ -107,6 +107,7 @@ public:
     impact::ReplayRing replay{96u*1024u*1024u,512,true};
     bool replaying=false,replayPairDistinct=false;
     float replayTime=0,replayBlend=0,lastCapture=-1;
+    uint32_t lastCapturedEncounter=0;
     DrawPush lastPicture{};
     impact::ApproachFrame approachFrame{};
     float cameraTargetX=0.f;
@@ -406,7 +407,7 @@ public:
         const auto approach=impact::approachStaging(p,earthProfile.radius,theiaProfile.radius);
         approachFrame=impact::frameApproach(earthProfile.radius,theiaProfile.radius,approach.separation,p.massRatio,h);
         cameraTargetX=approachFrame.targetX;
-        replay.reset();lastCapture=-1;
+        replay.reset();lastCapture=-1;lastCapturedEncounter=0;
     }
     void readDiagnostics(const impact::SpatialState& state){
         energyDrift=angularDrift=NAN;escapedEnergy=state.radiation[0];lastRadiated=state.radiation[1];lastCoolingLimited=state.radiation[2];
@@ -423,14 +424,18 @@ public:
         impact::SnapshotInfo info;info.params=params;info.time=time;info.h=h;info.contactMph=contactMph;
         std::copy_n(state.baseline,4,info.baseline);std::copy_n(state.diagnostics,4,info.diagnostics);std::copy_n(state.diagnosticMeta,4,info.diagnosticMeta);
         info.escapedEnergy=state.radiation[0];info.escapedCorrection=state.radiation[3];
+        info.lastContactTime=std::bit_cast<float>(state.encounter[1]);info.encounterTime=std::bit_cast<float>(state.encounter[2]);info.encounterCount=state.encounter[3];
         info.yaw=yaw;info.pitch=pitch;info.zoom=zoom;info.view=view;info.cameraTargetX=cameraTargetX;return info;
     }
     void capture(float yaw,float pitch,float zoom,uint32_t view){
         // At most one frame every 16 simulated seconds. A busy compressor
         // skips the capture and leaves the GPU and render worker moving.
-        if(replaying||!particles.map||(lastCapture>=0&&time-lastCapture<.02f))return;
-        if(replay.record(snapshotInfo(yaw,pitch,zoom,view),
-            std::span<const impact::Particle>(static_cast<const impact::Particle*>(particles.map),params.count)))lastCapture=time;
+        if(replaying||!particles.map||(lastCapture>=0&&time<=lastCapture))return;
+        auto info=snapshotInfo(yaw,pitch,zoom,view);
+        if(lastCapture>=0&&time-lastCapture<.02f&&info.encounterCount<=lastCapturedEncounter)return;
+        if(replay.record(info,std::span<const impact::Particle>(static_cast<const impact::Particle*>(particles.map),params.count))){
+            lastCapture=time;lastCapturedEncounter=info.encounterCount;
+        }
     }
     std::shared_ptr<const impact::ReplayFrame> selectedFrame() const {
         return replayBlend<.5f||!bFrame?aFrame:bFrame;
@@ -454,6 +459,7 @@ public:
         impact::SpatialState state{};state.stepData[0]=info.time;
         std::copy_n(info.baseline,4,state.baseline);std::copy_n(info.diagnostics,4,state.diagnostics);std::copy_n(info.diagnosticMeta,4,state.diagnosticMeta);
         state.radiation[0]=info.escapedEnergy;state.radiation[3]=info.escapedCorrection;
+        state.encounter[1]=std::bit_cast<uint32_t>(info.lastContactTime);state.encounter[2]=std::bit_cast<uint32_t>(info.encounterTime);state.encounter[3]=info.encounterCount;
         impact::ApproachForecast forecast;
         if(info.time==0.f){ensureProfiles(info.params);forecast=impact::predictApproach(saved.particles,earthProfile.radius,theiaProfile.radius);}
         installParticles(saved.particles,state);setPreview(forecast);
@@ -463,7 +469,7 @@ public:
     }
     impact::SnapshotInfo openRun(const std::filesystem::path& path){
         auto saved=impact::loadSnapshot(path);auto info=restoreRun(saved);
-        replay.reset();lastCapture=-1;return info;
+        replay.reset(info.encounterCount);lastCapture=-1;lastCapturedEncounter=info.encounterCount;return info;
     }
     float seekReplay(float requested){
         auto pair=replay.bracket(requested);
@@ -510,7 +516,7 @@ public:
         if(!replaying||!selectedFrame())throw std::runtime_error("No replay frame selected");
         auto saved=impact::ReplayRing::unpack(*selectedFrame());
         restoreRun(saved);
-        replay.truncateAfter(saved.info.time);lastCapture=replay.range().count&&replay.range().last==saved.info.time?saved.info.time:-1.f;
+        replay.truncateAfter(saved.info.time);lastCapturedEncounter=saved.info.encounterCount;lastCapture=replay.range().count&&replay.range().last==saved.info.time?saved.info.time:-1.f;
         return time;
     }
     void destroySwap(){
@@ -789,6 +795,10 @@ extern "C" JNIEXPORT jintArray JNICALL Java_com_issisx_theiadot_Native_openRun(J
 extern "C" JNIEXPORT jfloatArray JNICALL Java_com_issisx_theiadot_Native_replayInfo(JNIEnv* env,jobject,jlong p){
     auto* e=get(p);auto r=e->replay.range();jfloat values[]={r.first,r.last,e->replaying?e->replayTime:e->time,float(r.count),e->replaying?1.f:0.f,r.captureFailed?1.f:0.f};
     auto out=env->NewFloatArray(6);if(out)env->SetFloatArrayRegion(out,0,6,values);return out;
+}
+extern "C" JNIEXPORT jfloatArray JNICALL Java_com_issisx_theiadot_Native_replayBookmarks(JNIEnv* env,jobject,jlong p){
+    try{auto b=get(p)->replay.bookmarks();auto out=env->NewFloatArray(jsize(b.size()));if(out&&!b.empty())env->SetFloatArrayRegion(out,0,jsize(b.size()),b.data());return out;}
+    catch(const std::exception& e){fail(env,e);return nullptr;}
 }
 extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_seekReplay(JNIEnv* env,jobject,jlong p,jfloat time){
     try{return get(p)->seekReplay(time);}catch(const std::exception& e){fail(env,e);return 0;}

@@ -12,6 +12,8 @@ struct SnapshotInfo {
     float yaw=0,pitch=0,zoom=7.8f;
     uint32_t view=0;
     float cameraTargetX=0;
+    float lastContactTime=0, encounterTime=0;
+    uint32_t encounterCount=0;
 };
 struct SavedSnapshot { SnapshotInfo info; std::vector<Particle> particles; };
 void saveSnapshot(const std::filesystem::path& path,const SnapshotInfo& info,std::span<const Particle> particles);

@@ -16,7 +16,7 @@ layout(std430,set=0,binding=2) buffer KeysB { uvec2 b[]; };
 layout(std430,set=0,binding=3) buffer Radix { uint offsets[]; };
 layout(std430,set=0,binding=4) buffer Ranges { uvec2 ranges[]; };
 layout(std430,set=0,binding=5) buffer MassTree { vec4 moments[]; }; // center of mass.xyz, mass
-layout(std430,set=0,binding=6) buffer Global { uvec4 low; uvec4 high; vec4 domain; uvec4 status; vec4 stepData; uvec4 control; vec4 baseline; vec4 diagnostics; vec4 diagnosticMeta; vec4 radiation; }; // low.w: invalid input, high.w: max neighbor count, status.x: traversal errors
+layout(std430,set=0,binding=6) buffer Global { uvec4 low; uvec4 high; vec4 domain; uvec4 status; vec4 stepData; uvec4 control; vec4 baseline; vec4 diagnostics; vec4 diagnosticMeta; vec4 radiation; uvec4 encounter; }; // low.w: invalid input, high.w: max neighbor count, status.x: traversal errors
 layout(std430,set=0,binding=7) buffer Results { vec4 result[]; }; // accel.xyz, neighbor count
 layout(std430,set=0,binding=8) buffer Backup { Particle saved[]; };
 layout(std430,set=0,binding=9) readonly buffer MaterialTable { uint eosWords[]; };
@@ -277,13 +277,14 @@ void main(){
         vec3 metric=vec3(0);
         if(i<pc.n){
             uint target=b[i].y;vec3 x=p[target].pos.xyz,accel=result[target].xyz;float heat=0.,viscousHeat=0.,h=stepData.z,reach=2.*h;
-            float rhoi=p[target].therm.x,pi=p[target].therm.y;
+            float rhoi=p[target].therm.x,pi=p[target].therm.y,origin=p[target].home.w;bool closeContact=false;
             ivec3 from=ivec3(cellAt(x-vec3(reach))),to=ivec3(cellAt(x+vec3(reach)));
             for(int z=from.z;z<=to.z;z++)for(int y=from.y;y<=to.y;y++)for(int xx=from.x;xx<=to.x;xx++){
                 uvec2 span=ranges[morton(uvec3(xx,y,z))];
                 for(uint k=span.x;k<span.y;k++){
                     uint j=b[k].y;if(j==target)continue;
                     vec3 d=x-p[j].pos.xyz;float r2=dot(d,d),r=sqrt(r2);
+                    if(!closeContact&&r<=h)closeContact=origin!=p[j].home.w;
                     if(r>=reach||r<=1e-6)continue;
                     float rhoj=p[j].therm.x,pj=p[j].therm.y;
                     vec3 dv=p[target].vel.xyz-p[j].vel.xyz,g=d*(grad(r,h)/r);
@@ -300,12 +301,12 @@ void main(){
                 }
             }
             if(badVec(accel)||isnan(heat)||isinf(heat)||!eosFinite(viscousHeat)||badVec(p[target].vel.xyz))atomicOr(status.x,8u);
-            else {metric=vec3(length(accel),length(p[target].vel.xyz)+hydro[target].x,0.);if(badVec(metric))atomicOr(status.x,8u);}
+            else {metric=vec3(length(accel),length(p[target].vel.xyz)+hydro[target].x,closeContact?1.:0.);if(badVec(metric))atomicOr(status.x,8u);}
             result[target]=vec4(accel,heat);hydro[target].w=max(viscousHeat,0.);
         }
         maxs[lane]=metric;barrier();
         for(uint s=32u;s>0u;s>>=1u){if(lane<s)maxs[lane]=max(maxs[lane],maxs[lane+s]);barrier();}
-        if(lane==0u){atomicMax(status.y,floatBitsToUint(maxs[0].x));atomicMax(status.z,floatBitsToUint(maxs[0].y));}
+        if(lane==0u){atomicMax(status.y,floatBitsToUint(maxs[0].x));atomicMax(status.z,floatBitsToUint(maxs[0].y));if(maxs[0].z>0.)atomicOr(encounter.x,1u);}
         break;
     }
     case 17u:{
@@ -340,7 +341,7 @@ void main(){
         break;
     }
     case 20u:{
-        if(i==0u){stepData.y=0.;stepData.z=pc.h;stepData.w=0.;control=uvec4(0);if(stepData.x==0.)radiation=vec4(0);}
+        if(i==0u){stepData.y=0.;stepData.z=pc.h;stepData.w=0.;control=uvec4(0);encounter.x=0u;if(stepData.x==0.){radiation=vec4(0);encounter=uvec4(0);}}
         break;
     }
     case 21u:{
@@ -355,7 +356,17 @@ void main(){
     case 23u:{
         if(i==0u){
             if(status.x!=0u){control.x|=4u;control.w|=status.x;}
-            if(control.x==0u)stepData.x+=stepData.y;
+            if(control.x==0u){
+                stepData.x+=stepData.y;
+                // Only accepted steps contribute. One smoothing length is a
+                // measured cross-origin close encounter, not a solid-surface collision time.
+                if(encounter.x!=0u){
+                    if(encounter.w==0u||stepData.x-uintBitsToFloat(encounter.y)>.05){
+                        encounter.z=floatBitsToUint(stepData.x);encounter.w+=1u;
+                    }
+                    encounter.y=floatBitsToUint(stepData.x);
+                }
+            }
         }
         break;
     }

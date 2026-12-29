@@ -63,12 +63,14 @@ internal object Native {
     external fun saveRun(p: Long, path: String, yaw: Float, pitch: Float, zoom: Float, view: Int)
     external fun openRun(p: Long, path: String): IntArray
     external fun replayInfo(p: Long): FloatArray
+    external fun replayBookmarks(p: Long): FloatArray
     external fun seekReplay(p: Long, time: Float): Float
     external fun exitReplay(p: Long)
     external fun branchReplay(p: Long): Float
 }
 data class ImpactSetup(val count: Int=4096, val angle: Float=45f,val speed: Float=1.1f,val ratio:Float=.12f,val core:Float=.31f,val seed:Int=17,val spin:Float=0f)
-data class ReplayStatus(val first:Float=0f,val last:Float=0f,val count:Int=0,val active:Boolean=false,val failed:Boolean=false,val direction:Int=0,val problem:String?=null)
+data class ReplayBookmark(val measuredTime:Float,val frameTime:Float)
+data class ReplayStatus(val first:Float=0f,val last:Float=0f,val count:Int=0,val active:Boolean=false,val failed:Boolean=false,val direction:Int=0,val problem:String?=null,val bookmarks:List<ReplayBookmark> = emptyList())
 data class ClumpMarker(val x:Float,val y:Float,val id:Int,val kind:Int)
 data class FrameStatus(val time:Float=0f,val fps:Float=0f,val ready:Boolean=false,val error:String?=null,val contactMph:Float=0f,val applied:ImpactSetup?=null,val energyDrift:Float=Float.NaN,val angularDrift:Float=Float.NaN,val replay:ReplayStatus=ReplayStatus(),val forecastMinutes:Float=Float.NaN,val forecastMiles:Float=Float.NaN,val clumpReport:String="",val markers:List<ClumpMarker> = emptyList())
 
@@ -160,7 +162,9 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
                         val energy=Native.energyDrift(ptr);val angular=Native.angularDrift(ptr)
                         val bounds=Native.replayInfo(ptr)
                         replayFirst=bounds[0];replayLast=bounds[1];nativeReplay=bounds[4]>0f
-                        val history=ReplayStatus(bounds[0],bounds[1],bounds[3].toInt(),nativeReplay,bounds[5]>0f,replayDirection,replayProblem)
+                        val rawBookmarks=Native.replayBookmarks(ptr)
+                        val bookmarks=(0 until rawBookmarks.size/2).map{ReplayBookmark(rawBookmarks[2*it],rawBookmarks[2*it+1])}
+                        val history=ReplayStatus(bounds[0],bounds[1],bounds[3].toInt(),nativeReplay,bounds[5]>0f,replayDirection,replayProblem,bookmarks)
                         val forecast=if(t==0f&&!nativeReplay)Native.forecast(ptr) else floatArrayOf(Float.NaN,Float.NaN)
                         val clumps=Native.clumpReport(ptr)
                         val labels=if(clumpLabels){val raw=Native.clumpMarkers(ptr);(0 until raw.size/4).map { i->ClumpMarker(raw[4*i],raw[4*i+1],raw[4*i+2].toInt(),raw[4*i+3].toInt()) }}else emptyList()
@@ -484,14 +488,23 @@ class MainActivity:ComponentActivity(){
                                     OutlinedButton(onClick={sim.playReplay(1)},modifier=Modifier.weight(1f)){Text("Play")}
                                 }
                                 Setting("Playback speed","%.1f×".format(playbackSpeed),playbackSpeed,.1f..4f){playbackSpeed=it;sim.replaySpeed=it}
-                                Text("1× shows 2.7 simulated minutes per second.",fontSize=10.sp,color=Muted)
+                                Text("1× shows 2.7 simulated minutes per second. Between recorded frames, motion is interpolated; encounters may leave larger gaps.",fontSize=10.sp,color=Muted)
+                                if(frame.replay.bookmarks.isNotEmpty()){
+                                    Text("Recorded close encounters",fontSize=12.sp,color=Ink,fontWeight=FontWeight.Medium)
+                                    frame.replay.bookmarks.takeLast(8).forEach{mark->
+                                        TextButton(onClick={scrubPreview=null;sim.seek(mark.frameTime)},modifier=Modifier.fillMaxWidth()){
+                                            Text("Encounter %.2f min · view %.2f min".format(mark.measuredTime*805/60,mark.frameTime*805/60),fontSize=12.sp,color=Ink)
+                                        }
+                                    }
+                                    Text("Particles from opposite bodies came within one smoothing length. This is a measured close encounter, not exact solid contact.",fontSize=10.sp,color=Muted)
+                                }
                             }
                             OutlinedButton(enabled=!runBusy,onClick={
                                 runBusy=true;sim.branchReplay{error->runBusy=false;runMessage=error;playing=error==null;dirty=true}
                             },modifier=Modifier.fillMaxWidth()){Text("Branch from nearest recorded frame")}
                             Text("Branching replaces later buffered frames. Return to live to keep them.",fontSize=10.sp,color=Muted)
                         }else if(frame.replay.count>1){
-                            OutlinedButton(enabled=frame.ready&&!runBusy,onClick={playing=false;sim.seek(frame.replay.first)},modifier=Modifier.fillMaxWidth()){Text("Replay (${frame.replay.count} frames)")}
+                            OutlinedButton(enabled=frame.ready&&!runBusy,onClick={playing=false;sim.seek(frame.replay.first)},modifier=Modifier.fillMaxWidth()){Text("Replay (${frame.replay.count} frames)"+if(frame.replay.bookmarks.isNotEmpty())" · ${frame.replay.bookmarks.size} encounters" else "")}
                         }
                         frame.replay.problem?.let{Text(it,fontSize=11.sp,color=Muted)}
                         if(frame.replay.failed)Text("Replay recording stopped: compression or memory limit.",fontSize=11.sp,color=Muted)

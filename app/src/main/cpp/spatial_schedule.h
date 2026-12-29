@@ -17,8 +17,9 @@ struct SpatialState {
     uint32_t control[4]; // refusal flags, max neighbors, occupancy accepted, persisted numerical refusal bits
     float baseline[4], diagnostics[4], diagnosticMeta[4]; // E,Lx,Ly,Lz; baseline scales, baseline valid, current valid
     float radiation[4]; // cumulative escaped energy, last escaped, last limited count, compensated-sum correction
+    uint32_t encounter[4]; // candidate close contact, last contact time bits, latest encounter time bits, episode count
 };
-static_assert(sizeof(SpatialState)==160);
+static_assert(sizeof(SpatialState)==176);
 
 // A single command sequence is used by Android and the headless test.
 // The caller inserts a compute write -> compute read/write dependency after

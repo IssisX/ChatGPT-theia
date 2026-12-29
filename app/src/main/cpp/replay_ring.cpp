@@ -47,10 +47,18 @@ void ReplayRing::compressLoop(){
             if(!stopping_&&work->epoch==epoch_){
                 if(!frame||frame->compressed.capacity()>budget_)failed_=true;
                 else if(frames_.empty()||frame->info.time>frames_.back()->info.time){
+                    frame->bookmark=frame->info.encounterCount>seenEncounters_;
+                    seenEncounters_=std::max(seenEncounters_,frame->info.encounterCount);
                     bytes_+=frame->storedBytes();
                     frames_.push_back(std::move(frame));
                     while(bytes_>budget_||frames_.size()>maxFrames_){
-                        bytes_-=frames_.front()->storedBytes();frames_.pop_front();
+                        // Keep recorded encounters and at least the newest two
+                        // frames when the hard budget allows. If all older
+                        // frames are bookmarks, forget the oldest encounter.
+                        auto end=frames_.size()>2?std::prev(frames_.end(),2):std::prev(frames_.end());
+                        auto victim=std::find_if(frames_.begin(),end,[](const auto& f){return !f->bookmark;});
+                        if(victim==end)victim=frames_.begin();
+                        bytes_-=(*victim)->storedBytes();frames_.erase(victim);
                     }
                 }
             }
@@ -59,12 +67,13 @@ void ReplayRing::compressLoop(){
         cv_.notify_all();
     }
 }
-void ReplayRing::reset(){
-    std::lock_guard lock(mutex_);++epoch_;pending_.reset();frames_.clear();bytes_=0;failed_=false;lastAnalysisAttempt_=-1;cv_.notify_all();
+void ReplayRing::reset(uint32_t knownEncounterCount){
+    std::lock_guard lock(mutex_);++epoch_;pending_.reset();frames_.clear();bytes_=0;failed_=false;seenEncounters_=knownEncounterCount;lastAnalysisAttempt_=-1;cv_.notify_all();
 }
 void ReplayRing::truncateAfter(float time){
     std::lock_guard lock(mutex_);++epoch_;pending_.reset();
     while(!frames_.empty()&&frames_.back()->info.time>time){bytes_-=frames_.back()->storedBytes();frames_.pop_back();}
+    seenEncounters_=frames_.empty()?0:frames_.back()->info.encounterCount;
     lastAnalysisAttempt_=-1;for(auto it=frames_.rbegin();it!=frames_.rend();++it)if((*it)->analysis){lastAnalysisAttempt_=(*it)->info.time;break;}
     cv_.notify_all();
 }
@@ -72,6 +81,11 @@ ReplayRange ReplayRing::range() const {
     std::lock_guard lock(mutex_);
     if(frames_.empty())return {0,0,0,0,failed_};
     return {frames_.front()->info.time,frames_.back()->info.time,uint32_t(frames_.size()),bytes_,failed_};
+}
+std::vector<float> ReplayRing::bookmarks() const {
+    std::lock_guard lock(mutex_);std::vector<float> out;
+    for(const auto& frame:frames_)if(frame->bookmark){out.push_back(frame->info.encounterTime);out.push_back(frame->info.time);}
+    return out;
 }
 ReplayBracket ReplayRing::bracket(float time) const{
     std::lock_guard lock(mutex_);

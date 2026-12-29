@@ -34,5 +34,23 @@ int main(){
     info.time=.21f;assert(analyzed.record(info,particles)&&analyzed.waitIdle());assert(analyzed.latestAnalysis(.1f)==a&&analyzed.latestAnalysis(.21f)->time==.21f);
     analyzed.truncateAfter(0);assert(analyzed.latestAnalysis(1.f)==a);analyzed.reset();assert(!analyzed.latestAnalysis(1.f));
     std::cout<<"PASS analysis is timestamped, bounded and cleared on branch/reset\n";
+    // Keep observed encounter frames without exceeding frame/byte budget,
+    // no duplicate for continuous contact, and no old-run/branch bookmarks.
+    ReplayRing events(2u*1024u*1024u,3);info.params.count=256;info.h=.1f;
+    auto record=[&](float time,uint32_t count,float event){
+        info.time=time;info.encounterCount=count;info.encounterTime=event;info.lastContactTime=count?time:0;
+        assert(events.record(info,particles)&&events.waitIdle());
+    };
+    record(0,0,0);record(.1f,1,.09f);record(.2f,1,.09f);record(.3f,1,.09f);record(.4f,2,.38f);record(.5f,2,.38f);
+    auto bookmarks=events.bookmarks();assert(bookmarks.size()==4&&bookmarks[0]==.09f&&bookmarks[1]==.1f&&bookmarks[2]==.38f&&bookmarks[3]==.4f);
+    assert(events.range().count==3&&events.range().last==.5f&&events.range().bytes<=2u*1024u*1024u);
+    assert(events.bracket(.1f).a==events.bracket(.1f).b);
+    events.truncateAfter(.1f);assert(events.bookmarks().size()==2);
+    record(.3f,2,.29f);assert(events.bookmarks().size()==4&&events.bookmarks()[2]==.29f);
+    events.reset(2);record(.4f,2,.29f);assert(events.bookmarks().empty());
+    record(.5f,3,.49f);record(.6f,4,.59f);record(.7f,5,.69f);
+    record(.8f,5,.69f);record(.9f,5,.69f);
+    auto newest=events.bracket(.85f);assert(newest.a->info.time==.8f&&newest.b->info.time==.9f);
+    std::cout<<"PASS bounded retained encounter bookmarks, branch and restored history isolation\n";
     std::cout<<"PASS 250k exact compressed replay, interpolation brackets, ring bounds, corruption, truncation and reset isolation\n";
 }

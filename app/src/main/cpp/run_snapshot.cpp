@@ -31,6 +31,8 @@ void validate(const SnapshotInfo& i){
     if(!std::isfinite(i.escapedEnergy)||i.escapedEnergy<0||!std::isfinite(i.escapedCorrection)||i.diagnosticMeta[0]<0||i.diagnosticMeta[1]<0||(i.diagnosticMeta[2]!=0&&i.diagnosticMeta[2]!=1)||
        (i.diagnosticMeta[3]!=0&&i.diagnosticMeta[3]!=1))
         throw std::runtime_error("Saved run contains invalid diagnostic flags");
+    if(!within(i.lastContactTime,0,i.time)||!within(i.encounterTime,0,i.lastContactTime)||(i.encounterCount==0&&(i.lastContactTime!=0||i.encounterTime!=0))||(i.encounterCount>0&&i.encounterTime<=0))
+        throw std::runtime_error("Saved run contains invalid encounter times");
 }
 void validateParticles(const SnapshotInfo& i,std::span<const Particle> particles){
     if(particles.size()!=i.params.count)throw std::runtime_error("Saved run particle count mismatch");
@@ -49,14 +51,14 @@ void validateParticles(const SnapshotInfo& i,std::span<const Particle> particles
 }
 Header encode(const SnapshotInfo& i){
     const auto& p=i.params;
-    Header h{magic,3,p.count,p.seed,bits(p.angle),bits(p.speed),bits(p.massRatio),bits(p.core),bits(p.spin),
+    Header h{magic,4,p.count,p.seed,bits(p.angle),bits(p.speed),bits(p.massRatio),bits(p.core),bits(p.spin),
         bits(i.time),bits(i.h),bits(i.contactMph)};
     for(size_t k=0;k<4;k++){h[12+k]=bits(i.baseline[k]);h[16+k]=bits(i.diagnostics[k]);h[20+k]=bits(i.diagnosticMeta[k]);}
     h[24]=bits(i.yaw);h[25]=bits(i.pitch);h[26]=bits(i.zoom);h[27]=i.view;h[28]=p.count*sizeof(Particle);h[29]=bits(i.escapedEnergy);h[30]=bits(i.escapedCorrection);h[31]=bits(i.cameraTargetX);
     return h;
 }
 SnapshotInfo decode(const Header& h){
-    if(h[0]!=magic||(h[1]!=1&&h[1]!=2&&h[1]!=3))throw std::runtime_error("Unsupported saved run version");
+    if(h[0]!=magic||(h[1]!=1&&h[1]!=2&&h[1]!=3&&h[1]!=4))throw std::runtime_error("Unsupported saved run version");
     if(h[2]>250000||h[28]!=uint64_t(h[2])*(h[1]==1?sizeof(LegacyParticle):sizeof(Particle))||(h[1]==1&&(h[29]||h[30]))||(h[1]<3&&h[31]))throw std::runtime_error("Invalid saved run length");
     SnapshotInfo i;
     i.params={h[2],num(h[4]),num(h[5]),num(h[6]),num(h[7]),h[3],num(h[8])};
@@ -94,7 +96,7 @@ void saveSnapshot(const std::filesystem::path& path,const SnapshotInfo& info,std
     close(fd);
     const std::filesystem::path partial(tmp);
     try{
-        Gzip f(partial,"wb1");f.write(h.data(),sizeof(h));f.write(particles.data(),particles.size_bytes());f.close();
+        Gzip f(partial,"wb1");f.write(h.data(),sizeof(h));const std::array<uint32_t,3> extra{bits(info.lastContactTime),bits(info.encounterTime),info.encounterCount};f.write(extra.data(),sizeof(extra));f.write(particles.data(),particles.size_bytes());f.close();
         syncFile(partial);
         if(std::rename(partial.c_str(),path.c_str())!=0)throw std::runtime_error("Cannot finish saved run");
         // A directory sync is best effort: the completed file has already
@@ -105,7 +107,9 @@ void saveSnapshot(const std::filesystem::path& path,const SnapshotInfo& info,std
 }
 SavedSnapshot loadSnapshot(const std::filesystem::path& path){
     Gzip f(path,"rb");Header h{};f.read(h.data(),sizeof(h));
-    SavedSnapshot out;out.info=decode(h);out.particles.resize(out.info.params.count);
+    SavedSnapshot out;out.info=decode(h);
+    if(h[1]>=4){std::array<uint32_t,3> extra{};f.read(extra.data(),sizeof(extra));out.info.lastContactTime=num(extra[0]);out.info.encounterTime=num(extra[1]);out.info.encounterCount=extra[2];validate(out.info);}
+    out.particles.resize(out.info.params.count);
     if(h[1]==1){
         std::vector<LegacyParticle> old(out.particles.size());f.read(old.data(),old.size()*sizeof(LegacyParticle));
         for(size_t k=0;k<old.size();++k)out.particles[k]={old[k].pos,old[k].vel,old[k].therm,old[k].home};
