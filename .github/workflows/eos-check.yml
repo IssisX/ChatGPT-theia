@@ -1,0 +1,26 @@
+name: Material model reference
+on:
+  push:
+    branches: [material-eos]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  equation-of-state:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: table
+        with:
+          path: /tmp/theia-aneos.bin
+          key: aneos-v1-${{ hashFiles('tools/pack_eos.py') }}
+      - if: steps.table.outputs.cache-hit != 'true'
+        run: python3 tools/pack_eos.py --sources /tmp/aneos-source --output /tmp/theia-aneos.bin
+      - name: Verify the exact packed data and continuum solver
+        run: |
+          echo 'dfe59b9c2545123aed903edac7bdd12ec8f7c27de1041276877c871347a72a5a  /tmp/theia-aneos.bin' | sha256sum --check
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/eos_test.cpp -o /tmp/eos-test
+          /tmp/eos-test /tmp/theia-aneos.bin
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/planet_profile_test.cpp app/src/main/cpp/planet_profile.cpp -o /tmp/profile-test
+          /tmp/profile-test /tmp/theia-aneos.bin
