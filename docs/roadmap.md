@@ -22,3 +22,9 @@ This is a fresh implementation, not a branch or a copy of the other Theia reposi
 - Standalone software Vulkan observed 250,000 particles, 130 sampled exact comparisons (0.3159% RMS and 2.5608% worst relative gravity error), an entire adaptive KDK step, and exact preservation of the prior particle state when a concentrated cluster exceeded the 256-neighbor budget.
 - GPU dispatch uses sorted neighboring invocations; shared group expansion is not implemented yet. Dense particles may force a smaller shared smoothing radius, and if the cap is still exceeded the step is refused rather than silently losing neighbors. This is a provisional SPH baseline, not a measured multiphase EOS.
 - This milestone connects the same tested stage schedule to Android and offers 32k, 100k and 250k modes. Actual Adreno speed, thermal behavior, and long-run energy/momentum conservation still need measurement on the Fold.
+
+## 0.3.0 material solver milestone
+The pinned iron/forsterite ANEOS tables and a hydrostatic continuum model replace the provisional pressure law at every particle count. Full GPU 250k material step and short 4097-particle continuity sequence passed on software Vulkan. 24 steps: 0.00091% energy drift from the host exact gravity diagnostic and 0.00065% angular momentum magnitude drift. These are short verification cases, not collision-scale fidelity or Fold performance proof.
+
+## Next batch
+Live tree-estimated energy/angular vector drift and exact compressed saved-run state. The replay timeline, long-run stable planets, radiative cooling and phase fractions, clumps/orbits, and richer surface rendering are still outstanding.

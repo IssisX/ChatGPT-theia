@@ -13,6 +13,7 @@
 #include "physics.h"
 #include "spatial_schedule.h"
 #include "planet_profile.h"
+#include "run_snapshot.h"
 #include <memory>
 
 namespace {
@@ -175,11 +176,11 @@ public:
             materialBytes=size;
         }catch(...){destroyBuffer(materialBuffer);throw;}
     }
-    void prepareSpatial(){
+    void prepareSpatial(uint32_t count,Buffer newParticles,Buffer newForces,std::array<Buffer,8>& newSpatial){
         VkPhysicalDeviceProperties prop{};vkGetPhysicalDeviceProperties(phys,&prop);
         auto& lim=prop.limits;
         if(lim.maxPerStageDescriptorStorageBuffers<impact::spatialBindingCount||lim.maxDescriptorSetStorageBuffers<impact::spatialBindingCount||
-           lim.maxComputeWorkGroupCount[0]<4096||lim.maxComputeWorkGroupSize[0]<64||lim.maxStorageBufferRange<std::max<VkDeviceSize>(materialBytes,params.count*sizeof(impact::Particle)))
+           lim.maxComputeWorkGroupCount[0]<4096||lim.maxComputeWorkGroupSize[0]<64||lim.maxStorageBufferRange<std::max<VkDeviceSize>(materialBytes,count*sizeof(impact::Particle)))
             throw std::runtime_error("This GPU cannot fit the scalable solver buffers");
         if(!spatial){
             std::array<VkDescriptorSetLayoutBinding,impact::spatialBindingCount> bindings{};
@@ -198,42 +199,86 @@ public:
             cp.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_COMPUTE_BIT,s,"main",nullptr};
             VkResult r=vkCreateComputePipelines(device,VK_NULL_HANDLE,1,&cp,nullptr,&spatial);vkDestroyShaderModule(device,s,nullptr);check(r,"spatial compute pipeline");
         }
-        const uint32_t count=params.count;
         const std::array<VkDeviceSize,8> sizes{8ull*count,8ull*count,64ull*impact::blocks(count),8ull*impact::spatialCells,
             16ull*impact::spatialNodes,sizeof(impact::SpatialState),VkDeviceSize(count)*sizeof(impact::Particle),16ull*count};
-        for(size_t i=0;i<sizes.size();i++)spatialBuffers[i]=makeBuffer(sizes[i],VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,i==5);
-        std::memset(spatialBuffers[5].map,0,sizeof(impact::SpatialState));
+        for(size_t i=0;i<sizes.size();i++)newSpatial[i]=makeBuffer(sizes[i],VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,i==5);
+        std::memset(newSpatial[5].map,0,sizeof(impact::SpatialState));
         std::array<VkDescriptorBufferInfo,impact::spatialBindingCount> infos{};
-        infos[0]={particles.b,0,VK_WHOLE_SIZE};for(uint32_t i=1;i<=6;i++)infos[i]={spatialBuffers[i-1].b,0,VK_WHOLE_SIZE};
-        infos[7]={forces.b,0,VK_WHOLE_SIZE};infos[8]={spatialBuffers[6].b,0,VK_WHOLE_SIZE};
-        infos[9]={materialBuffer.b,0,materialBytes};infos[10]={spatialBuffers[7].b,0,VK_WHOLE_SIZE};
+        infos[0]={newParticles.b,0,VK_WHOLE_SIZE};for(uint32_t i=1;i<=6;i++)infos[i]={newSpatial[i-1].b,0,VK_WHOLE_SIZE};
+        infos[7]={newForces.b,0,VK_WHOLE_SIZE};infos[8]={newSpatial[6].b,0,VK_WHOLE_SIZE};
+        infos[9]={materialBuffer.b,0,materialBytes};infos[10]={newSpatial[7].b,0,VK_WHOLE_SIZE};
         std::array<VkWriteDescriptorSet,impact::spatialBindingCount> w{};
         for(uint32_t i=0;i<w.size();i++){w[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};w[i].dstSet=spatialSet;w[i].dstBinding=i;w[i].descriptorCount=1;w[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w[i].pBufferInfo=&infos[i];}
         vkUpdateDescriptorSets(device,w.size(),w.data(),0,nullptr);
     }
-    void reset(impact::Params p){
-        if(!device){params=p;return;}
-        p.count=std::clamp(p.count,256u,250000u);params=p;running=false;time=0;energyDrift=angularDrift=NAN;frameSerial=0;error.clear();
-        check(vkDeviceWaitIdle(device),"wait reset");
-        loadEos();
-        if(profileRatio!=params.massRatio||profileCore!=params.core){
-            auto earth=impact::hydrostaticPlanet(*eos,1.,params.core);
-            auto theia=impact::hydrostaticPlanet(*eos,params.massRatio,params.core);
-            earthProfile=std::move(earth);theiaProfile=std::move(theia);
-            profileRatio=params.massRatio;profileCore=params.core;
+    // Allocate the replacement before retiring the current run. A failed
+    // open or allocation leaves the previous particles and descriptors valid.
+    void installParticles(std::span<const impact::Particle> scene,const impact::SpatialState& state){
+        Buffer nextParticles{},nextForces{};std::array<Buffer,8> nextSpatial{};
+        try{
+            nextParticles=makeBuffer(scene.size_bytes(),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,true);
+            nextForces=makeBuffer(scene.size()*sizeof(impact::V4),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,false);
+            std::memcpy(nextParticles.map,scene.data(),scene.size_bytes());
+            prepareSpatial(uint32_t(scene.size()),nextParticles,nextForces,nextSpatial);
+            std::memcpy(nextSpatial[5].map,&state,sizeof(state));
+        }catch(...){
+            for(auto& b:nextSpatial)destroyBuffer(b);
+            destroyBuffer(nextParticles);destroyBuffer(nextForces);throw;
         }
-        auto initial=impact::profileScene(params,*eos,earthProfile,theiaProfile);
-        contactMph=float(initial.contactSpeed*std::sqrt(impact::energyUnit)*2.236936292);
-        auto& scene=initial.particles;
-        h=std::cbrt(4.19f/float(params.count))*1.3f;
-        releaseSpatialBuffers();if(particles.b)destroyBuffer(particles);if(forces.b)destroyBuffer(forces);
-        particles=makeBuffer(scene.size()*sizeof(impact::Particle),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,true);
-        forces=makeBuffer(scene.size()*sizeof(impact::V4),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,false);
-        std::memcpy(particles.map,scene.data(),scene.size()*sizeof(impact::Particle));
-        VkDescriptorBufferInfo infos[2]={{particles.b,0,scene.size()*sizeof(impact::Particle)},{forces.b,0,scene.size()*sizeof(impact::V4)}};
+        VkDescriptorBufferInfo infos[2]={{nextParticles.b,0,scene.size_bytes()},{nextForces.b,0,scene.size()*sizeof(impact::V4)}};
         VkWriteDescriptorSet w[2]{};for(uint32_t i=0;i<2;i++){w[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};w[i].dstSet=set;w[i].dstBinding=i;w[i].descriptorCount=1;w[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w[i].pBufferInfo=&infos[i];}
         vkUpdateDescriptorSets(device,2,w,0,nullptr);
-        prepareSpatial();
+        releaseSpatialBuffers();destroyBuffer(particles);destroyBuffer(forces);
+        particles=nextParticles;forces=nextForces;spatialBuffers=nextSpatial;
+    }
+    void reset(impact::Params p){
+        if(!device){params=p;return;}
+        p.count=std::clamp(p.count,256u,250000u);
+        check(vkDeviceWaitIdle(device),"wait reset");
+        loadEos();
+        if(profileRatio!=p.massRatio||profileCore!=p.core){
+            auto earth=impact::hydrostaticPlanet(*eos,1.,p.core);
+            auto theia=impact::hydrostaticPlanet(*eos,p.massRatio,p.core);
+            earthProfile=std::move(earth);theiaProfile=std::move(theia);
+            profileRatio=p.massRatio;profileCore=p.core;
+        }
+        auto initial=impact::profileScene(p,*eos,earthProfile,theiaProfile);
+        impact::SpatialState zero{};
+        installParticles(initial.particles,zero);
+        params=p;running=false;time=0;energyDrift=angularDrift=NAN;frameSerial=0;error.clear();
+        contactMph=float(initial.contactSpeed*std::sqrt(impact::energyUnit)*2.236936292);
+        h=std::cbrt(4.19f/float(params.count))*1.3f;
+    }
+    void readDiagnostics(const impact::SpatialState& state){
+        energyDrift=angularDrift=NAN;
+        if(state.diagnosticMeta[2]>0.5f&&state.diagnosticMeta[3]>0.5f){
+            double E=state.baseline[0],es=state.diagnosticMeta[0];
+            double L=std::hypot(double(state.baseline[1]),double(state.baseline[2]),double(state.baseline[3]));
+            double ls=state.diagnosticMeta[1];
+            energyDrift=std::abs(E)>std::max(1e-12,es*1e-6)?float(100.*(double(state.diagnostics[0])-E)/std::abs(E)):NAN;
+            angularDrift=L>std::max(1e-12,ls*1e-6)?float(100.*std::hypot(double(state.diagnostics[1])-state.baseline[1],double(state.diagnostics[2])-state.baseline[2],double(state.diagnostics[3])-state.baseline[3])/L):NAN;
+        }
+    }
+    void saveRun(const std::filesystem::path& path,float yaw,float pitch,float zoom,uint32_t view){
+        if(!device||!particles.map)throw std::runtime_error("No live run to save");
+        check(vkDeviceWaitIdle(device),"wait save");
+        impact::SpatialState state{};std::memcpy(&state,spatialBuffers[5].map,sizeof(state));
+        impact::SnapshotInfo info;info.params=params;info.time=time;info.h=h;info.contactMph=contactMph;
+        std::copy_n(state.baseline,4,info.baseline);std::copy_n(state.diagnostics,4,info.diagnostics);std::copy_n(state.diagnosticMeta,4,info.diagnosticMeta);
+        info.yaw=yaw;info.pitch=pitch;info.zoom=zoom;info.view=view;
+        impact::saveSnapshot(path,info,std::span<const impact::Particle>(static_cast<const impact::Particle*>(particles.map),params.count));
+    }
+    impact::SnapshotInfo openRun(const std::filesystem::path& path){
+        auto saved=impact::loadSnapshot(path);const auto& info=saved.info;
+        if(!device)throw std::runtime_error("Vulkan is not ready");
+        check(vkDeviceWaitIdle(device),"wait open");
+        loadEos();
+        impact::SpatialState state{};state.stepData[0]=info.time;
+        std::copy_n(info.baseline,4,state.baseline);std::copy_n(info.diagnostics,4,state.diagnostics);std::copy_n(info.diagnosticMeta,4,state.diagnosticMeta);
+        installParticles(saved.particles,state);
+        params=info.params;h=info.h;time=info.time;contactMph=info.contactMph;running=false;frameSerial=0;error.clear();
+        readDiagnostics(state);
+        return info;
     }
     void destroySwap(){
         if(!device)return;vkDeviceWaitIdle(device);
@@ -371,13 +416,7 @@ public:
         if(updatedSpatial){
             impact::SpatialState state{};std::memcpy(&state,spatialBuffers[5].map,sizeof(state));
             time=state.stepData[0];
-            if(state.control[0]==0u&&state.diagnosticMeta[2]>0.5f&&state.diagnosticMeta[3]>0.5f){
-                double E=state.baseline[0],es=state.diagnosticMeta[0];
-                double L=std::hypot(double(state.baseline[1]),double(state.baseline[2]),double(state.baseline[3]));
-                double ls=state.diagnosticMeta[1];
-                energyDrift=std::abs(E)>std::max(1e-12,es*1e-6)?float(100.*(double(state.diagnostics[0])-E)/std::abs(E)):NAN;
-                angularDrift=L>std::max(1e-12,ls*1e-6)?float(100.*std::hypot(double(state.diagnostics[1])-state.baseline[1],double(state.diagnostics[2])-state.baseline[2],double(state.diagnostics[3])-state.baseline[3])/L):NAN;
-            }
+            if(state.control[0]==0u)readDiagnostics(state);
             if(state.control[0]!=0u)error=(state.control[0]&2u)?"Neighbor budget exceeded; last complete state preserved":((state.control[3]&32u)?"Material state outside EOS; last complete state preserved":"Numerical step refused; last complete state preserved");else error.clear();
         }
         return time;
@@ -399,3 +438,23 @@ extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_contactMph(J
 
 extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_energyDrift(JNIEnv*,jobject,jlong p){return get(p)->energyDrift;}
 extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_angularDrift(JNIEnv*,jobject,jlong p){return get(p)->angularDrift;}
+
+// Paths are selected only from the app's private saved-run directory.
+static std::filesystem::path savedPath(JNIEnv* env,jstring value){
+    if(!value)throw std::runtime_error("Missing saved run path");
+    const char* chars=env->GetStringUTFChars(value,nullptr);
+    if(!chars)throw std::runtime_error("Cannot read saved run path");
+    std::string path(chars);env->ReleaseStringUTFChars(value,chars);return path;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_issisx_theiadot_Native_saveRun(JNIEnv* env,jobject,jlong p,jstring path,jfloat yaw,jfloat pitch,jfloat zoom,jint view){
+    try{get(p)->saveRun(savedPath(env,path),yaw,pitch,zoom,uint32_t(view));}catch(const std::exception& e){fail(env,e);}
+}
+extern "C" JNIEXPORT jintArray JNICALL Java_com_issisx_theiadot_Native_openRun(JNIEnv* env,jobject,jlong p,jstring path){
+    try{
+        auto* engine=get(p);auto i=engine->openRun(savedPath(env,path));auto bits=[](float v){return std::bit_cast<jint>(v);};
+        jint values[]={jint(i.params.count),bits(i.params.angle),bits(i.params.speed),bits(i.params.massRatio),bits(i.params.core),
+            std::bit_cast<jint>(i.params.seed),bits(i.params.spin),bits(i.time),bits(i.yaw),bits(i.pitch),bits(i.zoom),jint(i.view),
+            bits(i.contactMph),bits(engine->energyDrift),bits(engine->angularDrift)};
+        jintArray result=env->NewIntArray(15);if(result)env->SetIntArrayRegion(result,0,15,values);return result;
+    }catch(const std::exception& e){fail(env,e);return nullptr;}
+}

@@ -4,6 +4,8 @@
 #include "physics.h"
 #include "spatial_schedule.h"
 #include "planet_profile.h"
+#include "run_snapshot.h"
+#include <unistd.h>
 #include <array>
 #include <cassert>
 #include <cstring>
@@ -195,6 +197,25 @@ int main(int argc,char** argv){
             run(scene,h,false,true,false,k>0);
             auto g=static_cast<const Global*>(buffers[6].data);elapsed=g->stepData[0];
             std::memcpy(scene.data(),buffers[0].data,scene.size()*sizeof(scene[0]));
+            if(k==11){
+                // Branch from an actual saved and decompressed frame. Hidden
+                // scratch buffers must never be needed to recreate its next step.
+                impact::SnapshotInfo info;info.params=params;info.time=float(elapsed);info.h=h;info.contactMph=20000;
+                std::copy_n(g->baseline,4,info.baseline);std::copy_n(g->diagnostics,4,info.diagnostics);std::copy_n(g->diagnosticMeta,4,info.diagnosticMeta);
+                auto file=std::filesystem::temp_directory_path()/("theia-live-"+std::to_string(getpid())+".theia");
+                impact::saveSnapshot(file,info,scene);auto opened=impact::loadSnapshot(file);std::filesystem::remove(file);
+                run(scene,h,false,true,false,true);
+                std::vector<impact::Particle> reference(scene.size());std::memcpy(reference.data(),buffers[0].data,reference.size()*sizeof(reference[0]));
+                const Global expected=*g;
+                Global restored{};restored.stepData[0]=opened.info.time;
+                std::copy_n(opened.info.baseline,4,restored.baseline);std::copy_n(opened.info.diagnostics,4,restored.diagnostics);std::copy_n(opened.info.diagnosticMeta,4,restored.diagnosticMeta);
+                std::memcpy(buffers[6].data,&restored,sizeof(restored));
+                run(opened.particles,h,false,true,false,true);
+                assert(std::memcmp(reference.data(),buffers[0].data,reference.size()*sizeof(reference[0]))==0);
+                assert(g->stepData[0]==expected.stepData[0]&&std::memcmp(g->baseline,expected.baseline,16)==0&&std::memcmp(g->diagnostics,expected.diagnostics,16)==0);
+                scene=std::move(reference);elapsed=g->stepData[0];++k;
+                std::cout<<"PASS saved-frame branch reproduces the complete next GPU step exactly\n";
+            }
         }
         auto after=diagnostic(scene);
         double e=std::abs(after.energy-before.energy)/std::max(std::abs(before.energy),1e-12);

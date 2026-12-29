@@ -31,6 +31,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import java.io.File
+import java.text.DateFormat
+import java.util.Date
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
@@ -48,6 +52,8 @@ internal object Native {
     external fun contactMph(p: Long): Float
     external fun energyDrift(p: Long): Float
     external fun angularDrift(p: Long): Float
+    external fun saveRun(p: Long, path: String, yaw: Float, pitch: Float, zoom: Float, view: Int)
+    external fun openRun(p: Long, path: String): IntArray
 }
 data class ImpactSetup(val count: Int=4096, val angle: Float=45f,val speed: Float=1.1f,val ratio:Float=.12f,val core:Float=.31f,val seed:Int=17,val spin:Float=0f)
 data class FrameStatus(val time:Float=0f,val fps:Float=0f,val ready:Boolean=false,val error:String?=null,val contactMph:Float=0f,val applied:ImpactSetup?=null,val energyDrift:Float=Float.NaN,val angularDrift:Float=Float.NaN)
@@ -73,6 +79,8 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
     private var lastTime=0f
     private var failure:String?=null
     private var applied:ImpactSetup?=null
+    private val requestedPreview=AtomicLong(0)
+    private var appliedRevision=-1L
     private val pm=app.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val listener=PowerManager.OnThermalStatusChangedListener{thermal=it}
     init{
@@ -129,9 +137,10 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
     }
     fun preview(p:ImpactSetup){
         setup=p; running=false
+        val revision=requestedPreview.incrementAndGet()
         handler.removeCallbacksAndMessages(previewToken)
         handler.postAtTime({
-            if(ptr!=0L&&!stopped)try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);applied=p;failure=null;lastTime=0f;handler.removeCallbacks(loop);if(attached)handler.post(loop);val mph=Native.contactMph(ptr);main.post{status(FrameStatus(0f,0f,attached,null,mph,p))}}catch(t:Throwable){reportFailure(t)}
+            if(ptr!=0L&&!stopped&&requestedPreview.get()==revision)try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);applied=p;appliedRevision=revision;failure=null;lastTime=0f;handler.removeCallbacks(loop);if(attached)handler.post(loop);val mph=Native.contactMph(ptr);main.post{status(FrameStatus(0f,0f,attached,null,mph,p))}}catch(t:Throwable){reportFailure(t)}
         },previewToken,android.os.SystemClock.uptimeMillis()+100)
     }
     private val previewToken=Any()
@@ -140,8 +149,41 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
             if(attached&&failure==null){
                 // Never start before a pending preview has been applied.
                 handler.removeCallbacksAndMessages(previewToken)
-                if(lastTime==0f){val p=setup;try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);applied=p}catch(t:Throwable){reportFailure(t);return@post}}
+                val revision=requestedPreview.get()
+                if(appliedRevision!=revision){val p=setup;try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);applied=p;appliedRevision=revision;lastTime=0f}catch(t:Throwable){reportFailure(t);return@post}}
                 running=true
+            }
+        }
+    }
+    fun saveRun(file:File, result:(String?)->Unit){
+        val y=yaw;val p=pitch;val z=zoom;val v=view
+        handler.post{
+            if(stopped||ptr==0L||!attached||appliedRevision!=requestedPreview.get()){
+                main.post{result("The preview is not ready to save")};return@post
+            }
+            val error=try{Native.saveRun(ptr,file.absolutePath,y,p,z,v);null}catch(t:Throwable){t.message ?: "Could not save run"}
+            main.post{result(error)}
+        }
+    }
+    fun openRun(file:File,result:(ImpactSetup?,String?)->Unit){
+        running=false;handler.removeCallbacksAndMessages(previewToken)
+        val revision=requestedPreview.incrementAndGet()
+        handler.post{
+            if(stopped||ptr==0L||!attached||requestedPreview.get()!=revision){
+                main.post{result(null,"Vulkan is not ready")};return@post
+            }
+            try{
+                val b=Native.openRun(ptr,file.absolutePath)
+                val p=ImpactSetup(b[0],Float.fromBits(b[1]),Float.fromBits(b[2]),Float.fromBits(b[3]),Float.fromBits(b[4]),b[5],Float.fromBits(b[6]))
+                lastTime=Float.fromBits(b[7]);yaw=Float.fromBits(b[8]);pitch=Float.fromBits(b[9]);zoom=Float.fromBits(b[10]);view=b[11]
+                setup=p;applied=p;appliedRevision=revision;failure=null;count=0;lastReport=0
+                val next=FrameStatus(lastTime,0f,true,null,Float.fromBits(b[12]),p,Float.fromBits(b[13]),Float.fromBits(b[14]))
+                main.post{status(next);result(p,null)}
+            }catch(t:Throwable){
+                // Native validates and allocates before replacing a run.
+                // Preserve the old applied setup and let the person resume it.
+                if(requestedPreview.get()==revision){applied?.let{setup=it};appliedRevision=revision}
+                main.post{result(null,t.message ?: "Could not open run")}
             }
         }
     }
@@ -195,7 +237,40 @@ class MainActivity:ComponentActivity(){
                 var showControls by remember{mutableStateOf(true)}
                 var view by remember{mutableIntStateOf(0)}
                 var dirty by remember{mutableStateOf(false)}
-                fun change(p:ImpactSetup){setup=p;dirty=false;sim.preview(p);playing=false
+                val runDirectory=remember{File(filesDir,"runs")}
+                fun savedFiles()=runDirectory.listFiles{f->f.isFile&&f.extension=="theia"}?.sortedByDescending{it.lastModified()}.orEmpty()
+                var saved by remember{mutableStateOf(savedFiles())}
+                var savedDialog by remember{mutableStateOf(false)}
+                var runBusy by remember{mutableStateOf(false)}
+                var runMessage by remember{mutableStateOf<String?>(null)}
+                var deleteFile by remember{mutableStateOf<File?>(null)}
+                if(savedDialog)AlertDialog(onDismissRequest={if(!runBusy)savedDialog=false},title={Text("Saved runs")},
+                    text={Column(Modifier.verticalScroll(rememberScrollState())){
+                        runMessage?.let{Text(it,fontSize=12.sp,color=Muted)}
+                        if(saved.isEmpty())Text("No saved runs yet.")
+                        else saved.forEach{file->
+                            Text(DateFormat.getDateTimeInstance().format(Date(file.lastModified())),fontWeight=FontWeight.Medium)
+                            Text("%.1f MB".format(file.length()/1_000_000.0),fontSize=12.sp,color=Muted)
+                            Row(verticalAlignment=Alignment.CenterVertically){
+                                TextButton(enabled=!runBusy&&frame.ready,onClick={
+                                    runBusy=true;playing=false;sim.openRun(file){loaded,error->
+                                        runBusy=false
+                                        if(loaded!=null){setup=loaded;view=sim.view;dirty=true;savedDialog=false;runMessage="Saved run opened"}
+                                        else runMessage=error
+                                    }
+                                }){Text("Open")}
+                                TextButton(enabled=!runBusy,onClick={deleteFile=file}){Text("Delete",color=Muted)}
+                            }
+                            HorizontalDivider(color=Field)
+                        }
+                    }},
+                    confirmButton={TextButton(enabled=!runBusy,onClick={savedDialog=false}){Text("Close")}})
+                deleteFile?.let{file->AlertDialog(onDismissRequest={deleteFile=null},title={Text("Delete saved run?")},
+                    text={Text("This permanently removes this saved run, not the simulation currently on screen.")},
+                    confirmButton={TextButton(onClick={runMessage=if(file.delete())"Saved run deleted" else "Could not delete saved run";saved=savedFiles();deleteFile=null}){Text("Delete")}},
+                    dismissButton={TextButton(onClick={deleteFile=null}){Text("Keep")}})}
+
+                fun change(p:ImpactSetup){setup=p;dirty=false;sim.preview(p);playing=false;frame=frame.copy(ready=false)
                     pref.edit().putInt("count",p.count).putFloat("angle",p.angle).putFloat("speed",p.speed).putFloat("ratio",p.ratio).putFloat("core",p.core).putInt("seed",p.seed).putFloat("spin",p.spin).apply()}
                 val picture:@Composable (Modifier)->Unit={mod->
                     Box(mod.background(Background)){
@@ -213,27 +288,36 @@ class MainActivity:ComponentActivity(){
                     Column(mod.background(Background).padding(horizontal=18.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(9.dp)){
                         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween){
                             Text("IMPACT INSTRUMENT",fontSize=11.sp,letterSpacing=2.sp,color=Muted)
-                            Text("0.3.0 · ANEOS tree solver",fontSize=10.sp,color=Muted)
+                            Text("0.4.0 · ANEOS tree solver",fontSize=10.sp,color=Muted)
                         }
-                        Button(enabled=frame.ready,onClick={
+                        Button(enabled=frame.ready&&!runBusy,onClick={
                             if(playing){sim.pause();playing=false}else{sim.start();playing=true;dirty=true}
                         },modifier=Modifier.fillMaxWidth().height(50.dp),colors=ButtonDefaults.buttonColors(containerColor=Accent,contentColor=Background)){
                             Text(if(playing)"PAUSE" else if(frame.time>0)"RESUME" else "START",fontSize=18.sp,fontWeight=FontWeight.Bold)
                         }
-                        if(frame.time>0||dirty)OutlinedButton(onClick={change(setup)},modifier=Modifier.fillMaxWidth()){Text("New crash")}
+                        if(frame.time>0||dirty)OutlinedButton(enabled=!runBusy,onClick={change(setup)},modifier=Modifier.fillMaxWidth()){Text("New crash")}
                         if(frame.time>0f){
                             val e=if(frame.energyDrift.isFinite())"%+.4f%%".format(frame.energyDrift) else "—"
                             val a=if(frame.angularDrift.isFinite())"%.4f%%".format(frame.angularDrift) else "—"
                             Text("Energy drift $e · Angular drift $a",fontSize=12.sp,color=Ink)
                             Text("Tree estimate · — means the reference is near zero or unavailable",fontSize=10.sp,color=Muted)
                         }
+                        OutlinedButton(enabled=frame.ready&&!runBusy&&frame.applied==setup,onClick={
+                            if(!runDirectory.exists()&&!runDirectory.mkdirs()){runMessage="Could not create saved-run folder"}
+                            else {runBusy=true
+                                val file=File(runDirectory,"run-"+System.currentTimeMillis()+".theia")
+                                sim.saveRun(file){error->runBusy=false;runMessage=error ?: "Run saved";saved=savedFiles()}
+                            }
+                        },modifier=Modifier.fillMaxWidth()){Text(if(runBusy)"Working…" else "Save this run")}
+                        TextButton(enabled=!runBusy,onClick={saved=savedFiles();savedDialog=true}){Text("Saved runs (${saved.size})")}
+                        runMessage?.let{Text(it,fontSize=11.sp,color=Muted)}
                         Text("View",color=Muted,fontSize=11.sp)
                         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(5.dp)){
                             listOf("Heat","Material","Speed","Heat band").forEachIndexed{i,name->
                                 FilterChip(selected=view==i,onClick={view=i;sim.view=i},label={Text(name,fontSize=11.sp)},modifier=Modifier.weight(1f))
                             }
                         }
-                        if(!playing&&frame.time==0f&&!dirty){
+                        if(!playing&&frame.time==0f&&!dirty&&!runBusy){
                             Text("Approach presets",fontSize=14.sp,fontWeight=FontWeight.Medium,color=Ink)
                             listOf("Moon-forming candidate" to ImpactSetup(setup.count,45f,1.08f,.12f,.31f,setup.seed,0f),
                                    "Glancing impact" to ImpactSetup(setup.count,70f,1.3f,.15f,.31f,setup.seed,0f),
@@ -259,7 +343,7 @@ class MainActivity:ComponentActivity(){
                         }else{
                             Text("GPU ANEOS tree solver · ${setup.count} particles",color=Muted,fontSize=12.sp)
                         }
-                        Text("ANEOS material data: Dou 2024 (CC BY 4.0). Phase fractions, radiative cooling, replay and Fold performance are not proven.",fontSize=11.sp,color=Muted)
+                        Text("ANEOS material data: Dou 2024 (CC BY 4.0). Saved runs retain exact particles. Replay playback, radiative cooling, phase fractions and Fold performance are not proven.",fontSize=11.sp,color=Muted)
                         Spacer(Modifier.height(14.dp))
                     }
                 }
