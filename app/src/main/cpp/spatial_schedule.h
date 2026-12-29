@@ -38,7 +38,7 @@ void spatialStep(uint32_t n,Dispatch&& stage,bool surfaceCooling=false){
     auto fluid=[&](uint32_t half){
         spatialTree(n,stage);
         for(int retry=0;retry<3;retry++){stage(12,groups,0,1);stage(13,1,0,0);}
-        stage(12,groups,0,1);stage(14,1,0,0);stage(15,groups,0,0);stage(25,1,0,0);stage(16,groups,0,0);stage(17,1,0,half);
+        stage(12,groups,0,1);stage(14,1,0,0);stage(15,groups,0,0);stage(25,1,0,0);stage(31,groups,0,0);stage(32,groups,0,0);stage(25,1,0,0);stage(16,groups,0,0);stage(17,1,0,half);
     };
     stage(20,1,0,0);stage(21,groups,0,0);
     fluid(0);stage(26,groups,0,0);stage(27,1,0,0);stage(18,groups,0,0);stage(22,1,0,0);

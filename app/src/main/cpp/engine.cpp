@@ -94,7 +94,7 @@ public:
     bool timingOverflow=false;
     impact::GpuTiming gpuTiming{};
     uint64_t acceptedSteps=0,refusedSteps=0;
-    uint32_t worstNeighbors=0;
+    uint32_t worstNeighbors=0,lastInterfaceFallback=0;
     float lastDt=0;
     int hottest=0;
     impact::Params params;
@@ -201,7 +201,7 @@ public:
         createPreviewGpu();
         reset(params);
     }
-    void resetMeasurement(){gpuTiming={};acceptedSteps=refusedSteps=0;worstNeighbors=0;lastDt=0;hottest=0;escapedEnergy=lastRadiated=lastCoolingLimited=0;}
+    void resetMeasurement(){gpuTiming={};acceptedSteps=refusedSteps=0;worstNeighbors=0;lastInterfaceFallback=0;lastDt=0;hottest=0;escapedEnergy=lastRadiated=lastCoolingLimited=0;}
     void beginTiming(bool enabled){
         timingCount=0;timingOverflow=false;
         if(!timestampPool||!enabled)return;
@@ -246,11 +246,12 @@ public:
         if(std::isfinite(energyDrift))out<<energyDrift;else out<<"not measured";
         out<<"; angular drift (%): ";if(std::isfinite(angularDrift))out<<angularDrift;else out<<"not measured";out<<"\n";
         out<<std::scientific<<"Opaque-surface radiation estimate, escaped J: "<<double(escapedEnergy)*impact::earthMass*impact::energyUnit<<"; last step J: "<<double(lastRadiated)*impact::earthMass*impact::energyUnit<<std::fixed<<"; limited particles last step: "<<lastCoolingLimited<<"\n";
+        out<<"Last interface density fallback count (second half step): "<<lastInterfaceFallback<<"\n";
         if(!error.empty())out<<"Last refusal: "<<error<<"\n";
         if(!timestampPool){out<<"GPU hardware timestamps unavailable; no timing estimate fabricated.\n";return out.str();}
         auto line=[&](const char* name,const impact::TimingStat& t){if(t.count)out<<name<<": last "<<t.last<<" ms; avg "<<t.average()<<" ms; worst "<<t.worst<<" ms ("<<t.count<<" samples)\n";};
         line("Whole GPU frame",gpuTiming.frame);line("Solver work per step",gpuTiming.solver);
-        static constexpr const char* names[]={"Bounds reset","Bounds","Domain","Keys","Histogram","Radix prefix","Radix scatter","Clear ranges","Ranges","Leaf moments","Tree parents","Gravity","Neighbor counts","Neighbor retry","Neighbor gate","Density and EOS","Pressure work","Time-step gate","First kick/drift","Second kick/EOS","Step setup","Backup","Drift gate","Commit clock","Rollback gate","Density gate","Diag partials","Diag final","Exposure clear","Sky-facing cells","Radiation","Picture"};
+        static constexpr const char* names[]={"Bounds reset","Bounds","Domain","Keys","Histogram","Radix prefix","Radix scatter","Clear ranges","Ranges","Leaf moments","Tree parents","Gravity","Neighbor counts","Neighbor retry","Neighbor gate","Density and EOS","Pressure work","Time-step gate","First kick/drift","Second kick/EOS","Step setup","Backup","Drift gate","Commit clock","Rollback gate","Density gate","Diag partials","Diag final","Exposure clear","Sky-facing cells","Radiation","Interface density estimate","Interface EOS","Picture"};
         for(uint32_t k=0;k<=impact::GpuTiming::draw;k++)line(names[k],gpuTiming.group[k]);
         return out.str();
     }
@@ -687,7 +688,7 @@ public:
             impact::SpatialState state{};std::memcpy(&state,spatialBuffers[5].map,sizeof(state));
             time=state.stepData[0];
             worstNeighbors=std::max(worstNeighbors,uint32_t(state.stepData[3]));
-            lastDt=state.stepData[1];
+            lastDt=state.stepData[1];lastInterfaceFallback=state.status[3];
             if(state.control[0]==0u){++acceptedSteps;readDiagnostics(state);}else ++refusedSteps;
             if(state.control[0]!=0u)error=(state.control[0]&2u)?"Neighbor budget exceeded; last complete state preserved":((state.control[3]&32u)?"Material state outside EOS; last complete state preserved":"Numerical step refused; last complete state preserved");else error.clear();
         }

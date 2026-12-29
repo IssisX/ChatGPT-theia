@@ -62,6 +62,7 @@ jobs:
           spirv-val --target-env vulkan1.0 /tmp/spatial.spv
           g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_spatial_test.cpp app/src/main/cpp/physics.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp app/src/main/cpp/run_snapshot.cpp -lvulkan -lz -o /tmp/spatial-test
           stdbuf -oL -eL /tmp/spatial-test /tmp/spatial.spv /tmp/theia-aneos.bin
+          /tmp/spatial-test /tmp/spatial.spv /tmp/theia-aneos.bin interfaces
           /tmp/spatial-test /tmp/spatial.spv /tmp/theia-aneos.bin shock
           /tmp/spatial-test /tmp/spatial.spv /tmp/theia-aneos.bin prefix
           g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/gpu_timing_test.cpp -o /tmp/gpu-timing

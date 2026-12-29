@@ -33,6 +33,8 @@ int main(int argc,char** argv){
     if(argc!=3&&argc!=4) return 2;
     const bool continuity=argc==4&&std::string(argv[3])=="continuity";
     const bool impactRun=argc==4&&std::string(argv[3])=="impact";
+    const bool settling=argc==4&&std::string(argv[3])=="settling";
+    const bool interfaces=argc==4&&std::string(argv[3])=="interfaces";
     const bool shock=argc==4&&std::string(argv[3])=="shock";
     const bool cooling=argc==4&&std::string(argv[3])=="cooling";
     const bool prefix=argc==4&&std::string(argv[3])=="prefix";
@@ -149,7 +151,7 @@ int main(int argc,char** argv){
             assert(std::memcmp(final,scene.data(),count*sizeof(scene[0]))!=0);
             assert(gl->diagnosticMeta[2]==1&&gl->diagnosticMeta[3]==1);
             for(float a:gl->diagnostics)assert(std::isfinite(a));
-            if(!impactRun)std::cout<<count<<" particle adaptive KDK step: time "<<gl->stepData[0]<<", smoothing "<<gl->stepData[2]<<", max neighbors "<<gl->control[1]<<", software Vulkan "<<seconds<<"s"<<std::endl;
+            if(!impactRun&&!settling)std::cout<<count<<" particle adaptive KDK step: time "<<gl->stepData[0]<<", smoothing "<<gl->stepData[2]<<", max neighbors "<<gl->control[1]<<", software Vulkan "<<seconds<<"s"<<std::endl;
             return results;
         }
         if(bad){assert(gl->low[3]!=0);for(auto v:results)assert(v.x==0&&v.y==0&&v.z==0);return results;}
@@ -213,6 +215,53 @@ int main(int argc,char** argv){
         }
         if(query)vkDestroyQueryPool(device,query,nullptr);else std::cout<<"Timestamp unavailable on this device\n";
         std::cout<<"PASS exact parallel radix prefixes, including uneven chunks and full 250k capacity\n";
+    }else if(settling){
+        // A solitary planet has no incoming impact energy. Measure artificial
+        // motion, thermal change and expansion for almost two dynamical times.
+        params.count=2294;params.seed=17;
+        auto pair=impact::profileScene(params,eos,impact::hydrostaticPlanet(eos,1,params.core),impact::hydrostaticPlanet(eos,params.massRatio,params.core)).particles;
+        std::vector<impact::Particle> scene;
+        for(auto p:pair)if(p.home.w==0){p.pos.x=p.home.x;p.pos.y=p.home.y;p.pos.z=p.home.z;p.vel.x=p.vel.y=p.vel.z=0;scene.push_back(p);}
+        const auto initial=scene;const float h=std::cbrt(4.19f/scene.size())*1.3f;
+        double time=0,peak=0,worstRms=0,worstR=0,worstFallback=0;
+        for(int k=0;k<1600&&time<1.85;k++){
+            run(scene,h,false,true,false,k>0,false);
+            const auto* state=static_cast<const Global*>(buffers[6].data);
+            std::memcpy(scene.data(),buffers[0].data,scene.size()*sizeof(scene[0]));time=state->stepData[0];
+            double vrms=0,rmsR=0,mass=0,heat=0;
+            for(size_t i=0;i<scene.size();++i){
+                const auto&p=scene[i];mass+=p.pos.w;vrms+=p.pos.w*impact::dot(p.vel,p.vel);
+                double radius=std::sqrt(impact::dot(p.pos,p.pos)),before=std::sqrt(impact::dot(initial[i].pos,initial[i].pos));
+                rmsR+=p.pos.w*std::pow(radius-before,2);peak=std::max(peak,double(p.therm.z));heat+=p.pos.w*(p.vel.w-initial[i].vel.w);
+            }
+            vrms=std::sqrt(vrms/mass);rmsR=std::sqrt(rmsR/mass);
+            worstFallback=std::max(worstFallback,double(state->status[3]));worstRms=std::max(worstRms,vrms);worstR=std::max(worstR,rmsR);
+            if(k%100==0||time>=1.85)std::cout<<"SETTLING "<<time*805.468/60<<" min: RMS v "<<vrms*impact::earthRadius/805.468<<" m/s, RMS radial change "<<rmsR<<", peak T "<<peak<<", thermal delta "<<heat<<", fallback "<<state->status[3]<<std::endl;
+        }
+        std::cout<<"SETTLING RESULT "<<time*805.468/60<<" min, peak RMS v "<<worstRms*impact::earthRadius/805.468<<" m/s, peak radial RMS "<<worstR<<", peak T "<<peak<<", max fallbacks "<<worstFallback<<std::endl;
+        assert(time>=1.85);
+    }else if(interfaces){
+        // Measure before large movement, so positions and EOS errors are not
+        // conflated. Thresholds are below the old measured errors.
+        for(uint32_t count:{2048u,8192u}){
+            params.count=count;params.seed=17;
+            auto scene=impact::profileScene(params,eos,impact::hydrostaticPlanet(eos,1,params.core),impact::hydrostaticPlanet(eos,params.massRatio,params.core)).particles;
+            const float h=std::cbrt(4.19f/count)*1.3f;
+            run(scene,h,false,true);
+            const auto* out=static_cast<const impact::Particle*>(buffers[0].data);
+            for(int body=0;body<2;body++)for(int mat=0;mat<2;mat++){
+                double density=0,pressure=0,temp=0;uint32_t n=0;
+                for(uint32_t i=0;i<count;i++)if(int(scene[i].home.w)==body&&int(scene[i].therm.w)==mat){
+                    density+=std::pow(double(out[i].therm.x)/scene[i].therm.x-1.,2);
+                    pressure+=std::pow(double(out[i].therm.y-scene[i].therm.y)*impact::pressureUnit/1e9,2);
+                    temp+=std::pow(double(out[i].therm.z-scene[i].therm.z),2);++n;
+                }
+                density=std::sqrt(density/n);pressure=std::sqrt(pressure/n);temp=std::sqrt(temp/n);
+                std::cout<<"interface "<<count<<" body "<<body<<" material "<<mat<<" RMS relative density "<<density<<", pressure GPa "<<pressure<<", T K "<<temp<<std::endl;
+                assert(density<.08&&pressure<25.&&temp<800.);
+            }
+        }
+        std::cout<<"PASS corrected continuum density, pressure and temperature after actual GPU step\n";
     }else if(impactRun){
         params.count=2048;params.angle=45;params.speed=1.08f;params.massRatio=.12f;params.seed=17;
         auto scene=impact::profileScene(params,eos,impact::hydrostaticPlanet(eos,1,params.core),impact::hydrostaticPlanet(eos,params.massRatio,params.core)).particles;

@@ -12,7 +12,7 @@ struct TimingStat {
     double average()const{return count?sum/double(count):0;}
 };
 struct GpuTiming {
-    static constexpr uint32_t stages=31,draw=31,capacity=128;
+    static constexpr uint32_t stages=33,draw=33,capacity=128;
     // Queries are written in execution order: one at the start, then one
     // after every dispatch and the picture. Accumulate repeated stages.
     std::array<TimingStat,stages+1> group{};

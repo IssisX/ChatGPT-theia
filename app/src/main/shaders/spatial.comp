@@ -70,29 +70,40 @@ void markShock(uint target,float when,float previousHalf){
 }
 void main(){
     uint i=gl_GlobalInvocationID.x,lane=gl_LocalInvocationID.x,g=gl_WorkGroupID.x;
-    if(pc.stage==0u){
+    switch(pc.stage){
+    case 0u:{
         if(i==0u){low=uvec4(sentinel,sentinel,sentinel,0);high=uvec4(0);domain=vec4(0,0,0,1);status=uvec4(0);control.z=0u;}
-    }else if(pc.stage==1u){
+        break;
+    }
+    case 1u:{
         vec3 x=vec3(0);
         bool valid=i<pc.n;
         if(valid){vec4 v=p[i].pos;if(invalid(v)){atomicOr(low.w,1u);valid=false;}else x=v.xyz;}
         mins[lane]=valid?x:vec3(1e30);maxs[lane]=valid?x:vec3(-1e30);barrier();
         for(uint s=32u;s>0u;s>>=1u){if(lane<s){mins[lane]=min(mins[lane],mins[lane+s]);maxs[lane]=max(maxs[lane],maxs[lane+s]);}barrier();}
         if(lane==0u){for(uint d=0u;d<3u;d++){atomicMin(low[d],ordered(mins[0][d]));atomicMax(high[d],ordered(maxs[0][d]));}}
-    }else if(pc.stage==2u){
+        break;
+    }
+    case 2u:{
         if(i==0u&&low.w==0u){
             vec3 lo=vec3(unordered(low.x),unordered(low.y),unordered(low.z));
             vec3 hi=vec3(unordered(high.x),unordered(high.y),unordered(high.z));
             vec3 span=hi-lo;float halfSize=max(max(span.x,span.y),span.z)*.500001;
             domain=vec4(lo+span*.5,max(halfSize,1e-5));
         }
-    }else if(pc.stage==3u){
+        break;
+    }
+    case 3u:{
         if(i<pc.n){a[i]=uvec2(low.w==0u?morton(cellAt(p[i].pos.xyz)):0u,i);}
-    }else if(pc.stage==4u){
+        break;
+    }
+    case 4u:{
         if(lane<16u)bins[lane]=0u;barrier();
         if(i<pc.n){uint d=(inKey(i).x>>pc.shift)&15u;atomicAdd(bins[d],1u);}
         barrier();if(lane<16u)offsets[lane*pc.groups+g]=bins[lane];
-    }else if(pc.stage==5u){
+        break;
+    }
+    case 5u:{
         // One 64-lane workgroup gives four contiguous chunks to every
         // radix digit. All chunk sums are read before any offsets are
         // overwritten; the shared prefix is in exact digit/group order.
@@ -102,30 +113,42 @@ void main(){
         radixSums[lane]=total;barrier();
         uint before=0u;for(uint k=0u;k<lane;k++)before+=radixSums[k];
         for(uint k=first;k<last;k++){uint at=d*pc.groups+k,c=offsets[at];offsets[at]=before;before+=c;}
-    }else if(pc.stage==6u){
+        break;
+    }
+    case 6u:{
         uvec2 key=uvec2(0);
         if(i<pc.n){key=inKey(i);digits[lane]=(key.x>>pc.shift)&15u;}else digits[lane]=sentinel;
         barrier();
         if(i<pc.n){uint d=digits[lane],rank=0u;for(uint k=0u;k<lane;k++)rank+=digits[k]==d?1u:0u;outKey(offsets[d*pc.groups+g]+rank,key);}
-    }else if(pc.stage==7u){
+        break;
+    }
+    case 7u:{
         if(i<CELLS)ranges[i]=uvec2(0);
-    }else if(pc.stage==8u){
+        break;
+    }
+    case 8u:{
         // Five passes end in B; stable ties retain original particle index.
         if(i<pc.n){uint k=b[i].x;
             if(i==0u||b[i-1u].x!=k)ranges[k].x=i;
             if(i+1u==pc.n||b[i+1u].x!=k)ranges[k].y=i+1u;}
-    }else if(pc.stage==9u){
+        break;
+    }
+    case 9u:{
         if(i<CELLS){
             uvec2 span=ranges[i];vec4 sum=vec4(0),corr=vec4(0);
             if(low.w==0u)for(uint k=span.x;k<span.y;k++){vec4 x=p[b[k].y].pos;vec4 term=vec4(x.xyz*x.w,x.w)-corr;
                 vec4 next=sum+term;corr=(next-sum)-term;sum=next;}
             moments[offsetAt(LEVELS)+i]=sum.w>0.?vec4(sum.xyz/sum.w,sum.w):vec4(0);
         }
-    }else if(pc.stage==10u){
+        break;
+    }
+    case 10u:{
         uint count=1u<<(3u*pc.level);
         if(i<count){vec4 sum=vec4(0);for(uint child=0u;child<8u;child++){vec4 m=moments[offsetAt(pc.level+1u)+8u*i+child];sum+=vec4(m.xyz*m.w,m.w);}
             moments[offsetAt(pc.level)+i]=sum.w>0.?vec4(sum.xyz/sum.w,sum.w):vec4(0);}
-    }else if(pc.stage==11u){
+        break;
+    }
+    case 11u:{
         if(i>=pc.n)return;
         if(low.w!=0u){result[i]=vec4(0);return;}
         uint target=b[i].y;vec3 x=p[target].pos.xyz;uint key=b[i].x;
@@ -143,7 +166,9 @@ void main(){
         }
         if(any(isnan(force))||any(isinf(force))||!eosFinite(potential)){atomicOr(status.x,4u);force=vec3(0);}
         result[target]=vec4(force,0.);hydro[target].z=potential;
-    }else if(pc.stage==12u){
+        break;
+    }
+    case 12u:{
         if(i>=pc.n||low.w!=0u||(pc.level==1u&&control.z==1u))return;
         // Same range index for the SPH density/force stages. Report a
         // cap violation instead of truncating a list or dropping mass.
@@ -152,7 +177,9 @@ void main(){
         for(int z=from.z;z<=to.z;z++)for(int y=from.y;y<=to.y;y++)for(int xx=from.x;xx<=to.x;xx++){
             uvec2 span=ranges[morton(uvec3(xx,y,z))];for(uint k=span.x;k<span.y;k++){uint j=b[k].y;vec3 d=p[j].pos.xyz-x;if(j!=target&&dot(d,d)<reach*reach)++count;}}
         result[target].w=float(count);atomicMax(high.w,count);
-    }else if(pc.stage==13u){
+        break;
+    }
+    case 13u:{
         // Retry at a smaller shared kernel radius if a dense region exceeds
         // the work cap. Never truncate a particle list or silently drop mass.
         if(i==0u){
@@ -162,22 +189,27 @@ void main(){
                 else control.z=1u;
             }
         }
-    }else if(pc.stage==14u){
+        break;
+    }
+    case 14u:{
         if(i==0u){
             if(low.w!=0u||status.x!=0u)control.x|=1u;
             if(high.w>NEIGHBOR_CAP)control.x|=2u;
             control.y=high.w;stepData.w=max(stepData.w,float(high.w));
         }
-    }else if(pc.stage==15u){
+        break;
+    }
+    case 15u:{
         if(i>=pc.n||control.x!=0u)return;
         uint target=b[i].y;vec3 x=p[target].pos.xyz;float h=stepData.z,reach=2.*h;
         ivec3 from=ivec3(cellAt(x-vec3(reach))),to=ivec3(cellAt(x+vec3(reach)));
-        float rho=0.,divergence=0.;vec3 curl=vec3(0);
+        float rho=0.,divergence=0.;vec3 curl=vec3(0),imbalance=vec3(0);
         for(int z=from.z;z<=to.z;z++)for(int y=from.y;y<=to.y;y++)for(int xx=from.x;xx<=to.x;xx++){
             uvec2 span=ranges[morton(uvec3(xx,y,z))];
             for(uint k=span.x;k<span.y;k++){
                 uint j=b[k].y;vec3 d=x-p[j].pos.xyz;float r=length(d),m=p[j].pos.w;
-                rho+=m*kernel(r,h);
+                float weight=m*kernel(r,h);rho+=weight;
+                imbalance+=d*weight*(p[j].therm.w==p[target].therm.w?1.:-1.);
                 if(j!=target&&r>1e-6&&r<reach){
                     vec3 g=d*(grad(r,h)/r),dv=p[j].vel.xyz-p[target].vel.xyz;
                     divergence+=m*dot(dv,g);curl+=m*cross(dv,g);
@@ -189,9 +221,58 @@ void main(){
         EosSample mat=eosRhoEnergy(uint(p[target].therm.w),rho,p[target].vel.w);
         if(!mat.valid||!eosFinite(mat.pressure)||!eosFinite(mat.sound)){atomicOr(status.x,32u);return;}
         p[target].therm.xyz=vec3(rho,mat.pressure,mat.temperature);
-        float div=abs(divergence)/rho,rot=length(curl)/rho;
-        hydro[target].xy=vec2(mat.sound,div/max(div+rot+.0001*mat.sound/h,1e-20));
-    }else if(pc.stage==16u){
+        // Preserve the raw velocity-gradient sums for the corrected limiter.
+        hydro[target].xy=vec2(abs(divergence),length(curl));
+        // Ruiz-Bonilla et al. (2022), eq. 12. Cubic-spline half-kernel
+        // normalization for typical finite occupancy of this solver.
+        float I=5.8*length(imbalance)/(h*rho);
+        hydro[target].w=I;
+        if(!eosFinite(I))atomicOr(status.x,32u);
+        break;
+    }
+    case 31u:{
+        if(i>=pc.n||control.x!=0u)return;
+        uint target=b[i].y;vec3 x=p[target].pos.xyz;float h=stepData.z;
+        float raw=p[target].therm.x,rho=raw,I=hydro[target].w,beta=exp(-I*I);
+        // Raw states are immutable across this dispatch. KeysA is idle
+        // after the stable sort ends in KeysB, and holds corrected densities.
+        if(beta<.9999){
+            bool accepted=false;
+            vec3 sum=vec3(0);float reach=2.*h;
+            ivec3 from=ivec3(cellAt(x-vec3(reach))),to=ivec3(cellAt(x+vec3(reach)));
+            for(int z=from.z;z<=to.z;z++)for(int y=from.y;y<=to.y;y++)for(int xx=from.x;xx<=to.x;xx++){
+                uvec2 span=ranges[morton(uvec3(xx,y,z))];
+                for(uint k=span.x;k<span.y;k++){
+                    uint j=b[k].y;float w=kernel(length(p[j].pos.xyz-x),h)*exp(-hydro[j].w*hydro[j].w);
+                    sum+=vec3(p[j].therm.yz,1.)*w;
+                }
+            }
+            if(sum.z>0.&&!badVec(sum)){
+                vec2 estimate=mix(sum.xy/sum.z,p[target].therm.yz,beta);
+                float proposed;
+                if(eosTemperaturePressureDensity(uint(p[target].therm.w),estimate.y,estimate.x,raw,proposed)){
+                    EosSample state=eosRhoEnergy(uint(p[target].therm.w),proposed,p[target].vel.w);
+                    if(state.valid&&eosFinite(state.pressure)&&eosFinite(state.sound)){rho=proposed;accepted=true;}
+                }
+            }
+            if(!accepted)atomicAdd(status.w,1u);
+        }
+        a[target].x=floatBitsToUint(rho);
+        break;
+    }
+    case 32u:{
+        if(i>=pc.n||control.x!=0u)return;
+        uint target=b[i].y;float rho=uintBitsToFloat(a[target].x);
+        EosSample mat=eosRhoEnergy(uint(p[target].therm.w),rho,p[target].vel.w);
+        if(!mat.valid||!eosFinite(mat.pressure)||!eosFinite(mat.sound)){atomicOr(status.x,32u);return;}
+        p[target].therm.xyz=vec3(rho,mat.pressure,mat.temperature);
+        float div=hydro[target].x/rho,rot=hydro[target].y/rho;
+        float limiter=div/max(div+rot+.0001*mat.sound/stepData.z,1e-20);
+        if(!eosFinite(limiter)){atomicOr(status.x,32u);return;}
+        hydro[target].xy=vec2(mat.sound,limiter);
+        break;
+    }
+    case 16u:{
         if(control.x!=0u)return;
         vec3 metric=vec3(0);
         if(i<pc.n){
@@ -225,7 +306,9 @@ void main(){
         maxs[lane]=metric;barrier();
         for(uint s=32u;s>0u;s>>=1u){if(lane<s)maxs[lane]=max(maxs[lane],maxs[lane+s]);barrier();}
         if(lane==0u){atomicMax(status.y,floatBitsToUint(maxs[0].x));atomicMax(status.z,floatBitsToUint(maxs[0].y));}
-    }else if(pc.stage==17u){
+        break;
+    }
+    case 17u:{
         if(i==0u){
             if(status.x!=0u){control.x|=4u;control.w|=status.x;}
             if(pc.level==0u&&control.x==0u){
@@ -234,14 +317,18 @@ void main(){
                 if(isnan(stepData.y)||isinf(stepData.y)||stepData.y<=0.)control.x|=4u;
             }
         }
-    }else if(pc.stage==18u){
+        break;
+    }
+    case 18u:{
         if(i>=pc.n||control.x!=0u)return;
         p[i].vel.xyz+=result[i].xyz*(.5*stepData.y);
         p[i].vel.w+=result[i].w*(.5*stepData.y);
         p[i].pos.xyz+=p[i].vel.xyz*stepData.y;
         markShock(i,stepData.x+.5*stepData.y,-1.);
         if(badVec(p[i].pos.xyz)||badVec(p[i].vel.xyz)||!eosFinite(p[i].vel.w)||p[i].vel.w<0.)atomicOr(status.x,16u);
-    }else if(pc.stage==19u){
+        break;
+    }
+    case 19u:{
         if(i>=pc.n||control.x!=0u)return;
         p[i].vel.xyz+=result[i].xyz*(.5*stepData.y);
         p[i].vel.w+=result[i].w*(.5*stepData.y);
@@ -250,25 +337,39 @@ void main(){
         else p[i].therm.yz=vec2(mat.pressure,mat.temperature);
         markShock(i,stepData.x+stepData.y,stepData.x+.5*stepData.y);
         hydro[i].w=0.;result[i].w=0.; // no radiation until the exposure pass
-    }else if(pc.stage==20u){
+        break;
+    }
+    case 20u:{
         if(i==0u){stepData.y=0.;stepData.z=pc.h;stepData.w=0.;control=uvec4(0);if(stepData.x==0.)radiation=vec4(0);}
-    }else if(pc.stage==21u){
+        break;
+    }
+    case 21u:{
         if(i<pc.n)saved[i]=p[i];
-    }else if(pc.stage==22u){
+        break;
+    }
+    case 22u:{
         // Promote drift failure before the second tree rebuild clears status.
         if(i==0u&&status.x!=0u){control.x|=4u;control.w|=status.x;}
-    }else if(pc.stage==23u){
+        break;
+    }
+    case 23u:{
         if(i==0u){
             if(status.x!=0u){control.x|=4u;control.w|=status.x;}
             if(control.x==0u)stepData.x+=stepData.y;
         }
-    }else if(pc.stage==24u){
+        break;
+    }
+    case 24u:{
         // A refused step leaves exactly the previous state, not a half kick.
         if(i<pc.n&&control.x!=0u)p[i]=saved[i];
-    }else if(pc.stage==25u){
+        break;
+    }
+    case 25u:{
         // Publish density-stage failures before a barrier-using force group.
         if(i==0u&&status.x!=0u){control.x|=4u;control.w|=status.x;}
-    }else if(pc.stage==26u){
+        break;
+    }
+    case 26u:{
         // Reuse the now-idle radix scratch (16 words/group). This is after
         // the last sorted-key read and before the next radix pass.
         if(control.x!=0u||(pc.level==0u&&stepData.x>0.))return;
@@ -285,7 +386,9 @@ void main(){
             if(lane<stride){diagSum[lane]+=diagSum[lane+stride];diagScale[lane]+=diagScale[lane+stride];}barrier();
         }
         if(lane==0u){uint at=8u*g;for(uint k=0u;k<4u;k++){offsets[at+k]=floatBitsToUint(diagSum[0][k]);offsets[at+k+4u]=floatBitsToUint(diagScale[0][k]);}}
-    }else if(pc.stage==27u){
+        break;
+    }
+    case 27u:{
         if(i!=0u||control.x!=0u||(pc.level==0u&&stepData.x>0.))return;
         vec4 totals=vec4(0),scale=vec4(0),corr=vec4(0),scorr=vec4(0);
         for(uint g=0u;g<pc.groups;g++){
@@ -304,12 +407,16 @@ void main(){
             radiation.w=(next-radiation.x)-y;radiation.x=next;
             radiation.y=scale.z;radiation.z=scale.w;
         }
-    }else if(pc.stage==28u){
+        break;
+    }
+    case 28u:{
         // After gravity and the second kick, tree positions are no longer
         // needed. Reuse each leaf's xyz for six directional exposure flags.
         // The mass in w remains immutable until the next tree rebuild.
         if(i<CELLS&&control.x==0u)moments[offsetAt(LEVELS)+i].xyz=vec3(0);
-    }else if(pc.stage==29u){
+        break;
+    }
+    case 29u:{
         // 4096 lines per axis. Find the first and last occupied voxel on
         // each line: a covered interior cell gets no direct sky radiation.
         // One dispatch per axis prevents component read/modify/write races.
@@ -319,7 +426,9 @@ void main(){
         for(uint k=0u;k<64u;k++){cell[axis]=k;uint key=morton(cell);if(ranges[key].y>ranges[key].x){if(first==sentinel)first=key;last=key;}}
         if(first!=sentinel){moments[offsetAt(LEVELS)+first][axis]=first==last?2.:1.;
             if(first!=last)moments[offsetAt(LEVELS)+last][axis]=1.;}
-    }else if(pc.stage==30u){
+        break;
+    }
+    case 30u:{
         if(i>=pc.n||control.x!=0u)return;
         uint target=b[i].y;vec4 leaf=moments[offsetAt(LEVELS)+b[i].x];
         float rho=p[target].therm.x,m=p[target].pos.w,temp=p[target].therm.z;
@@ -356,5 +465,8 @@ void main(){
             p[target].vel.w=after;p[target].therm.yz=vec2(cooled.pressure,cooled.temperature);
             hydro[target].w=m*actual;
         }
+        break;
+    }
+    default: break;
     }
 }
