@@ -210,6 +210,38 @@ int main(int argc,char** argv){
     for(uint32_t i=0;i<W*H;i++){auto q=pixels+4*i;cyan+=q[0]<90&&q[1]>170&&q[2]>180;amber+=q[0]>235&&q[1]>145&&q[1]<180&&q[2]<75;}
     std::cout<<"Approach overlay pixels: "<<cyan<<" cyan, "<<amber<<" amber\n";
     assert(cyan>20&&amber>20);
+    // Exercise the production phase branch against actual EOS states from
+    // both materials. Check the center-pixel channel order, not a screenshot
+    // label, and prove the same state remains unchanged after rendering.
+    struct PhaseCase {Material m;float rho,temp;int kind;};
+    const PhaseCase phaseCases[]={
+        {Material::Rock,3300,300,1},{Material::Rock,2930,2163,2},
+        {Material::Rock,2900,3000,3},{Material::Rock,100,4000,4},
+        {Material::Rock,.0001f,4000,5},{Material::Rock,1000,7000,6},
+        {Material::Rock,100,300,0},{Material::Iron,8000,300,1},
+        {Material::Iron,7090,1809,2},{Material::Iron,7400,2400,3},
+        {Material::Iron,3500,9000,6}};
+    for(auto c:phaseCases){
+        Particle sample{};sample.pos.w=1;float rho=float(c.rho/densityUnit);
+        auto state=eos.rhoTemperature(c.m,rho,c.temp);assert(state.inRange);
+        sample.therm={rho,state.pressure,state.temperature,float(c.m==Material::Iron)};
+        std::memcpy(first.data,&sample,sizeof(sample));render(0,true,false,1,3.f,.2f,5);
+        auto q=pixels+4*(H/2*W+W/2);int r=q[0],g=q[1],b=q[2];
+        std::cout<<"Phase "<<c.kind<<" material "<<int(c.m)<<" rho "<<c.rho<<" T "<<c.temp<<" pixel "<<r<<","<<g<<","<<b<<'\n';
+        switch(c.kind){
+            case 0:assert(std::abs(r-g)<=2&&std::abs(g-b)<=2);break;
+            case 1:assert(b>g+15&&g>r+15);break;
+            case 2:assert(r>g+8&&g>b+40);break;
+            case 3:assert(r>g+35&&g>b+35);break;
+            case 4:assert(b>g+30&&r>g+15);break;
+            case 5:assert(g>r+55&&b>g-2);break;
+            case 6:assert(std::abs(r-g)<=2&&g>b+8);break;
+        }
+        assert(std::memcmp(first.data,&sample,sizeof(sample))==0);
+    }
+    std::memcpy(first.data,scene.particles.data(),N*sizeof(Particle));
+    render(0,true,false,N,7.8f,.8f*.1f,5,"matter-phase.ppm");
+    std::cout<<"PASS source-curve phase colors for 11 physically tabulated states\n";
     vkDestroyPipeline(device,guides,nullptr);vkDestroyShaderModule(device,gv,nullptr);vkDestroyShaderModule(device,gf,nullptr);vkDestroyPipelineLayout(device,guidePL,nullptr);vkDestroyDescriptorPool(device,guidePool,nullptr);vkDestroyDescriptorSetLayout(device,guideLayout,nullptr);
     std::cout<<"PASS surface reconstruction and exact replay with real staged ANEOS particles\n";
     vkDestroyPipeline(device,particles,nullptr);vkDestroyPipeline(device,composite,nullptr);vkDestroyShaderModule(device,sv,nullptr);vkDestroyShaderModule(device,sf,nullptr);

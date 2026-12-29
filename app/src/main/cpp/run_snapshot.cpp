@@ -22,7 +22,7 @@ void validate(const SnapshotInfo& i){
     const auto& p=i.params;
     if(p.count<256||p.count>250000||!within(p.angle,0,89)||!within(p.speed,.1,3)||!within(p.massRatio,.01,1)||
        !within(p.core,0,.85)||!within(p.spin,-.6,.6)||!within(i.time,0,1e7)||!within(i.h,1e-4,2)||
-       !within(i.contactMph,1,1e6)||!std::isfinite(i.yaw)||!within(i.pitch,-1.45,1.45)||!within(i.zoom,1.8,35)||i.view>4)
+       !within(i.contactMph,1,1e6)||!std::isfinite(i.yaw)||!within(i.pitch,-1.45,1.45)||!within(i.zoom,1.8,35)||i.view>5)
         throw std::runtime_error("Saved run contains invalid settings");
     for(size_t k=0;k<4;k++)if(!std::isfinite(i.baseline[k])||!std::isfinite(i.diagnostics[k])||!std::isfinite(i.diagnosticMeta[k]))
         throw std::runtime_error("Saved run contains invalid conservation data");

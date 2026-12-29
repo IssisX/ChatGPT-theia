@@ -424,7 +424,11 @@ class MainActivity:ComponentActivity(){
                                 FilterChip(selected=view==i,onClick={view=i;sim.view=i},label={Text(name,fontSize=11.sp)},modifier=Modifier.weight(1f))
                             }
                         }
-                        FilterChip(selected=view==4,onClick={view=4;sim.view=4},label={Text("Bare particles",fontSize=11.sp)})
+                        Row(horizontalArrangement=Arrangement.spacedBy(7.dp)){
+                            FilterChip(selected=view==4,onClick={view=4;sim.view=4},label={Text("Bare particles",fontSize=11.sp)})
+                            FilterChip(selected=view==5,onClick={view=5;sim.view=5},label={Text("Matter phase",fontSize=11.sp)})
+                        }
+                        if(view==5)Text("Blue: solid · gold: melting · orange: liquid · violet: mixed vapor · cyan: gas · cream: supercritical · gray: unknown. Equilibrium estimate.",fontSize=11.sp,color=Muted)
                         if(!playing&&frame.time==0f&&!dirty&&!runBusy&&!frame.replay.active){
                             Text("Approach presets",fontSize=14.sp,fontWeight=FontWeight.Medium,color=Ink)
                             listOf("Moon-forming candidate" to ImpactSetup(setup.count,45f,1.08f,.12f,.31f,setup.seed,0f),
@@ -451,7 +455,7 @@ class MainActivity:ComponentActivity(){
                         }else{
                             Text("GPU ANEOS tree solver · ${setup.count} particles",color=Muted,fontSize=12.sp)
                         }
-                        Text("ANEOS material data: Dou 2024 (CC BY 4.0). Saved runs and replay branches retain exact particles. Radiative cooling, phase fractions and Fold performance are not proven.",fontSize=11.sp,color=Muted)
+                        Text("ANEOS material data: Dou 2024 (CC BY 4.0). Saved runs and replay branches retain exact particles. Phase view uses original ANEOS coexistence curves; radiation and Fold performance are not proven.",fontSize=11.sp,color=Muted)
                         Spacer(Modifier.height(14.dp))
                     }
                 }

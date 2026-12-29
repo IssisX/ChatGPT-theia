@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "phase.glsl"
 struct Particle { vec4 pos; vec4 vel; vec4 therm; vec4 home; };
 layout(std430,set=0,binding=0) readonly buffer Particles { Particle p[]; };
 layout(std430,set=0,binding=1) readonly buffer ReplayEndpoint { Particle endpoint[]; };
@@ -30,7 +32,8 @@ void main(){
     float heat=smoothstep(1200.,6500.,t);
     vec3 hot=mix(vec3(.32,.055,.02),vec3(1.,.82,.4),heat);
     vec3 cool=mix(vec3(.115,.15,.18),vec3(.22,.092,.06),iron);
-    if(pc.opts.y<.5||pc.opts.y>3.5){color=mix(cool,hot,smoothstep(1200.,3200.,t));brightness=.35+1.3*heat;
+    if(pc.opts.y>4.5){color=phaseColor(matterPhase(q.therm));brightness=1.;}
+    else if(pc.opts.y<.5||pc.opts.y>3.5){color=mix(cool,hot,smoothstep(1200.,3200.,t));brightness=.35+1.3*heat;
         if(pc.opts.w>.5){color=mix(mix(vec3(.092,.073,.055),vec3(.15,.065,.029),iron),hot,smoothstep(1600.,4200.,t));brightness=1.6*smoothstep(1800.,6500.,t);}}
     else if(pc.opts.y<1.5){color=mix(vec3(.10,.58,.86),vec3(.94,.36,.13),iron);brightness=.9;}
     else if(pc.opts.y<2.5){color=mix(vec3(.18,.31,.83),vec3(1.,.57,.09),clamp(length(q.vel.xyz)/2.,0.,1.));brightness=1.;}

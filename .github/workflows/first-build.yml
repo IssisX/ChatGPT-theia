@@ -88,6 +88,7 @@ jobs:
             bare-particles.ppm
             particle-surface.ppm
             approach-forecast.ppm
+            matter-phase.ppm
           if-no-files-found: error
           retention-days: 3
   android:
