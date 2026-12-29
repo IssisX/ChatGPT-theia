@@ -75,8 +75,8 @@ int main(int argc,char** argv){
     assert(prop.limits.maxStorageBufferRange>=std::max<uint64_t>(capacity*sizeof(impact::Particle),uint64_t(eosBytes)));
     std::array<Buf,bindingCount> buffers{
         buffer(capacity*sizeof(impact::Particle)),buffer(capacity*8),buffer(capacity*8),
-        buffer(maxGroups*16*4),buffer(cells*8),buffer(nodes*16),buffer(96),buffer(capacity*16),buffer(capacity*sizeof(impact::Particle)),
-        buffer(eosBytes),buffer(capacity*8)};
+        buffer(maxGroups*16*4),buffer(cells*8),buffer(nodes*16),buffer(sizeof(impact::SpatialState)),buffer(capacity*16),buffer(capacity*sizeof(impact::Particle)),
+        buffer(eosBytes),buffer(capacity*16)};
     std::memcpy(buffers[9].data,material.data(),size_t(eosBytes));
     VkDescriptorSetLayoutBinding bindings[bindingCount]{};
     for(uint32_t i=0;i<bindingCount;i++)bindings[i]={i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
@@ -96,15 +96,15 @@ int main(int argc,char** argv){
     constexpr float theta=.4f,soft=.02f;
     struct Pair {uint32_t code,index;};
     using Global=impact::SpatialState;
-    auto run=[&](const std::vector<impact::Particle>& scene,float h,bool bad=false,bool integrate=false,bool reject=false){
+    auto run=[&](const std::vector<impact::Particle>& scene,float h,bool bad=false,bool integrate=false,bool reject=false,bool keepState=false){
         uint32_t count=uint32_t(scene.size()),groups=(count+63)/64;
         std::memcpy(buffers[0].data,scene.data(),count*sizeof(scene[0]));
         // Deliberately dirty all reused buffers. A stage may not rely on
         // their initially being zeroed by a driver.
         std::memset(buffers[1].data,0xA5,count*8);std::memset(buffers[2].data,0xA5,count*8);
         std::memset(buffers[3].data,0xA5,groups*16*4);std::memset(buffers[4].data,0xA5,cells*8);
-        std::memset(buffers[5].data,0xA5,nodes*16);std::memset(buffers[6].data,0xA5,96);std::memset(buffers[8].data,0xA5,count*sizeof(scene[0]));std::memset(buffers[10].data,0xFF,count*8);
-        if(integrate)static_cast<Global*>(buffers[6].data)->stepData[0]=0;
+        std::memset(buffers[5].data,0xA5,nodes*16);if(!keepState)std::memset(buffers[6].data,0xA5,sizeof(Global));std::memset(buffers[8].data,0xA5,count*sizeof(scene[0]));std::memset(buffers[10].data,0xFF,count*16);
+        if(integrate&&!keepState)static_cast<Global*>(buffers[6].data)->stepData[0]=0;
         auto* out=static_cast<impact::V4*>(buffers[7].data);for(uint32_t i=0;i<count;i++)out[i]={NAN,NAN,NAN,NAN};
         check(vkResetCommandBuffer(cmd,0));VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};check(vkBeginCommandBuffer(cmd,&begin));
         barrier(VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_HOST_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT);
@@ -131,7 +131,7 @@ int main(int argc,char** argv){
                 return results;
             }
             if(gl->control[0]!=0u)std::cerr<<"Refused: "<<gl->control[0]<<" status "<<gl->status[0]<<" cause "<<gl->control[3]<<" max neighbors "<<gl->control[1]<<" time "<<gl->stepData[0]<<" dt "<<gl->stepData[1]<<std::endl;
-            assert(gl->control[0]==0&&gl->stepData[0]>0&&gl->stepData[0]<=.0021f&&gl->control[1]<=256);
+            assert(gl->control[0]==0&&gl->stepData[0]>0&&gl->stepData[1]<=.0021f&&gl->control[1]<=256);
             for(uint32_t i=0;i<count;i++){
                 std::array<float,16> raw{};std::memcpy(raw.data(),&final[i],sizeof(final[i]));for(float v:raw)assert(std::isfinite(v));
                 assert(final[i].pos.w==scene[i].pos.w&&std::memcmp(&final[i].home,&scene[i].home,16)==0);
@@ -140,6 +140,8 @@ int main(int argc,char** argv){
                 assert(std::abs(final[i].therm.y-state.pressure)<.003f*std::max(1e-6f,state.pressure));
             }
             assert(std::memcmp(final,scene.data(),count*sizeof(scene[0]))!=0);
+            assert(gl->diagnosticMeta[2]==1&&gl->diagnosticMeta[3]==1);
+            for(float a:gl->diagnostics)assert(std::isfinite(a));
             std::cout<<count<<" particle adaptive KDK step: time "<<gl->stepData[0]<<", smoothing "<<gl->stepData[2]<<", max neighbors "<<gl->control[1]<<", software Vulkan "<<seconds<<"s"<<std::endl;
             return results;
         }
@@ -190,8 +192,8 @@ int main(int argc,char** argv){
         };
         auto before=diagnostic(scene);double elapsed=0;
         for(int k=0;k<24;k++){
-            run(scene,h,false,true);
-            auto g=static_cast<const Global*>(buffers[6].data);elapsed+=g->stepData[0];
+            run(scene,h,false,true,false,k>0);
+            auto g=static_cast<const Global*>(buffers[6].data);elapsed=g->stepData[0];
             std::memcpy(scene.data(),buffers[0].data,scene.size()*sizeof(scene[0]));
         }
         auto after=diagnostic(scene);
@@ -199,6 +201,17 @@ int main(int argc,char** argv){
         double l=std::abs(after.angular-before.angular)/std::max(std::abs(before.angular),1e-12);
         std::cout<<"24 consecutive material steps; time "<<elapsed<<", energy drift "<<100*e<<"%, angular momentum drift "<<100*l<<"%\n";
         assert(e<.005&&l<.005);
+        auto state=static_cast<const Global*>(buffers[6].data);
+        const double e0=state->baseline[0],e1=state->diagnostics[0];
+        const double L0=std::hypot(double(state->baseline[1]),double(state->baseline[2]),double(state->baseline[3]));
+        const double L1=std::hypot(double(state->diagnostics[1]),double(state->diagnostics[2]),double(state->diagnostics[3]));
+        const double eLive=std::abs(e1-e0)/std::max(std::abs(e0),1e-12);
+        const double lLive=std::hypot(double(state->diagnostics[1])-state->baseline[1],double(state->diagnostics[2])-state->baseline[2],double(state->diagnostics[3])-state->baseline[3])/std::max(L0,1e-12);
+        std::cout<<"GPU estimated drift "<<100*eLive<<"% energy, "<<100*lLive<<"% angular; E baseline "<<e0<<" vs exact "<<before.energy<<'\n';
+        assert(std::abs(e0-before.energy)<.005*std::max(.01,std::abs(before.energy)));
+        assert(std::abs(e1-after.energy)<.005*std::max(.01,std::abs(after.energy)));
+        assert(std::abs(L0-before.angular)<1e-5&&std::abs(L1-after.angular)<1e-5);
+        assert(eLive<.005&&lLive<.005);
     }else{
     auto scene=impact::makeScene(params);auto first=run(scene,.1f),second=run(scene,.1f);
     assert(std::memcmp(first.data(),second.data(),first.size()*sizeof(first[0]))==0);

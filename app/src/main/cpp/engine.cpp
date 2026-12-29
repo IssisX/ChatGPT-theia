@@ -64,6 +64,7 @@ public:
     uint32_t frameSerial=0;
     impact::Params params;
     float time=0,h=.16f,contactMph=0;
+    float energyDrift=NAN,angularDrift=NAN;
     bool depthReady=false, running=false, swapDirty=false;
     std::string error;
     explicit Engine(AAssetManager* a):assets(a){}
@@ -199,7 +200,7 @@ public:
         }
         const uint32_t count=params.count;
         const std::array<VkDeviceSize,8> sizes{8ull*count,8ull*count,64ull*impact::blocks(count),8ull*impact::spatialCells,
-            16ull*impact::spatialNodes,sizeof(impact::SpatialState),VkDeviceSize(count)*sizeof(impact::Particle),8ull*count};
+            16ull*impact::spatialNodes,sizeof(impact::SpatialState),VkDeviceSize(count)*sizeof(impact::Particle),16ull*count};
         for(size_t i=0;i<sizes.size();i++)spatialBuffers[i]=makeBuffer(sizes[i],VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,i==5);
         std::memset(spatialBuffers[5].map,0,sizeof(impact::SpatialState));
         std::array<VkDescriptorBufferInfo,impact::spatialBindingCount> infos{};
@@ -212,7 +213,7 @@ public:
     }
     void reset(impact::Params p){
         if(!device){params=p;return;}
-        p.count=std::clamp(p.count,256u,250000u);params=p;running=false;time=0;frameSerial=0;error.clear();
+        p.count=std::clamp(p.count,256u,250000u);params=p;running=false;time=0;energyDrift=angularDrift=NAN;frameSerial=0;error.clear();
         check(vkDeviceWaitIdle(device),"wait reset");
         loadEos();
         if(profileRatio!=params.massRatio||profileCore!=params.core){
@@ -370,6 +371,13 @@ public:
         if(updatedSpatial){
             impact::SpatialState state{};std::memcpy(&state,spatialBuffers[5].map,sizeof(state));
             time=state.stepData[0];
+            if(state.control[0]==0u&&state.diagnosticMeta[2]>0.5f&&state.diagnosticMeta[3]>0.5f){
+                double E=state.baseline[0],es=state.diagnosticMeta[0];
+                double L=std::hypot(double(state.baseline[1]),double(state.baseline[2]),double(state.baseline[3]));
+                double ls=state.diagnosticMeta[1];
+                energyDrift=std::abs(E)>std::max(1e-12,es*1e-6)?float(100.*(double(state.diagnostics[0])-E)/std::abs(E)):NAN;
+                angularDrift=L>std::max(1e-12,ls*1e-6)?float(100.*std::hypot(double(state.diagnostics[1])-state.baseline[1],double(state.diagnostics[2])-state.baseline[2],double(state.diagnostics[3])-state.baseline[3])/L):NAN;
+            }
             if(state.control[0]!=0u)error=(state.control[0]&2u)?"Neighbor budget exceeded; last complete state preserved":((state.control[3]&32u)?"Material state outside EOS; last complete state preserved":"Numerical step refused; last complete state preserved");else error.clear();
         }
         return time;
@@ -388,3 +396,6 @@ extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_frame(JNIEnv
 extern "C" JNIEXPORT jstring JNICALL Java_com_issisx_theiadot_Native_frameError(JNIEnv* env,jobject,jlong p){auto& error=get(p)->error;return error.empty()?nullptr:env->NewStringUTF(error.c_str());}
 
 extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_contactMph(JNIEnv*,jobject,jlong p){return get(p)->contactMph;}
+
+extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_energyDrift(JNIEnv*,jobject,jlong p){return get(p)->energyDrift;}
+extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_angularDrift(JNIEnv*,jobject,jlong p){return get(p)->angularDrift;}

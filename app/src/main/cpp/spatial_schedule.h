@@ -15,8 +15,9 @@ struct SpatialState {
     uint32_t status[4];
     float stepData[4]; // time, dt, smoothing length, reserved
     uint32_t control[4]; // refusal flags, max neighbors, occupancy accepted, persisted numerical refusal bits
+    float baseline[4], diagnostics[4], diagnosticMeta[4]; // E,Lx,Ly,Lz; baseline scales, baseline valid, current valid
 };
-static_assert(sizeof(SpatialState)==96);
+static_assert(sizeof(SpatialState)==144);
 
 // A single command sequence is used by Android and the headless test.
 // The caller inserts a compute write -> compute read/write dependency after
@@ -39,7 +40,7 @@ void spatialStep(uint32_t n,Dispatch&& stage){
         stage(12,groups,0,1);stage(14,1,0,0);stage(15,groups,0,0);stage(25,1,0,0);stage(16,groups,0,0);stage(17,1,0,half);
     };
     stage(20,1,0,0);stage(21,groups,0,0);
-    fluid(0);stage(18,groups,0,0);stage(22,1,0,0);
-    fluid(1);stage(19,groups,0,0);stage(23,1,0,0);stage(24,groups,0,0);
+    fluid(0);stage(26,groups,0,0);stage(27,1,0,0);stage(18,groups,0,0);stage(22,1,0,0);
+    fluid(1);stage(19,groups,0,0);stage(23,1,0,0);stage(26,groups,0,1);stage(27,1,0,1);stage(24,groups,0,0);
 }
 }

@@ -16,15 +16,16 @@ layout(std430,set=0,binding=2) buffer KeysB { uvec2 b[]; };
 layout(std430,set=0,binding=3) buffer Radix { uint offsets[]; };
 layout(std430,set=0,binding=4) buffer Ranges { uvec2 ranges[]; };
 layout(std430,set=0,binding=5) buffer MassTree { vec4 moments[]; }; // center of mass.xyz, mass
-layout(std430,set=0,binding=6) buffer Global { uvec4 low; uvec4 high; vec4 domain; uvec4 status; vec4 stepData; uvec4 control; }; // low.w: invalid input, high.w: max neighbor count, status.x: traversal errors
+layout(std430,set=0,binding=6) buffer Global { uvec4 low; uvec4 high; vec4 domain; uvec4 status; vec4 stepData; uvec4 control; vec4 baseline; vec4 diagnostics; vec4 diagnosticMeta; }; // low.w: invalid input, high.w: max neighbor count, status.x: traversal errors
 layout(std430,set=0,binding=7) buffer Results { vec4 result[]; }; // accel.xyz, neighbor count
 layout(std430,set=0,binding=8) buffer Backup { Particle saved[]; };
 layout(std430,set=0,binding=9) readonly buffer MaterialTable { uint eosWords[]; };
-layout(std430,set=0,binding=10) buffer Hydro { vec2 hydro[]; }; // sound speed, viscosity limiter
+layout(std430,set=0,binding=10) buffer Hydro { vec4 hydro[]; }; // sound speed, viscosity limiter, gravitational potential, spare
 #include "eos.glsl"
 layout(push_constant) uniform Push { uint n;uint groups;uint stage;uint shift;uint level;float theta;float soft;float h; } pc;
 shared vec3 mins[64],maxs[64];
 shared uint bins[16],digits[64];
+shared vec4 diagSum[64],diagScale[64];
 const uint sentinel=0xffffffffu;
 uint ordered(float x){uint u=floatBitsToUint(x);return (u&0x80000000u)!=0u?~u:(u^0x80000000u);}
 float unordered(uint u){return uintBitsToFloat((u&0x80000000u)!=0u?(u^0x80000000u):~u);}
@@ -42,9 +43,9 @@ uvec3 cellAt(vec3 x){
 uint offsetAt(uint level){return ((1u<<(3u*level))-1u)/7u;}
 uvec2 inKey(uint i){return ((pc.shift/4u)&1u)==0u?a[i]:b[i];}
 void outKey(uint i,uvec2 v){if(((pc.shift/4u)&1u)==0u)b[i]=v;else a[i]=v;}
-void forceFrom(inout vec3 force,vec3 d,float mass){
-    float q=dot(d,d)+pc.soft*pc.soft;
-    force+=mass*d*(inversesqrt(q)/q);
+void forceFrom(inout vec3 force,inout float potential,vec3 d,float mass){
+    float q=dot(d,d)+pc.soft*pc.soft,inv=inversesqrt(q);
+    force+=mass*d*(inv/q);potential-=mass*inv;
 }
 const uint NEIGHBOR_CAP=256u;
 const float PI=3.141592653589793;
@@ -113,19 +114,19 @@ void main(){
         if(low.w!=0u){result[i]=vec4(0);return;}
         uint target=b[i].y;vec3 x=p[target].pos.xyz;uint key=b[i].x;
         // A depth-six DFS has at most 1+7*6 pending siblings.
-        uvec2 todo[43];uint size=1u;todo[0]=uvec2(0,0);vec3 force=vec3(0);
+        uvec2 todo[43];uint size=1u;todo[0]=uvec2(0,0);vec3 force=vec3(0);float potential=0.;
         while(size>0u){
             uvec2 node=todo[--size];uint prefix=node.x,level=node.y;
             vec4 m=moments[offsetAt(level)+prefix];if(m.w<=0.)continue;
-            if(level==LEVELS){uvec2 span=ranges[prefix];for(uint k=span.x;k<span.y;k++){uint j=b[k].y;if(j!=target)forceFrom(force,p[j].pos.xyz-x,p[j].pos.w);}continue;}
+            if(level==LEVELS){uvec2 span=ranges[prefix];for(uint k=span.x;k<span.y;k++){uint j=b[k].y;if(j!=target)forceFrom(force,potential,p[j].pos.xyz-x,p[j].pos.w);}continue;}
             float width=2.*domain.w/float(1u<<level);
             vec3 center=domain.xyz-vec3(domain.w)+(vec3(unmorton(prefix,level))+.5)*width;
             bool owns=(key>>(3u*(LEVELS-level)))==prefix;
-            if(!owns&&pc.theta>0.&&length(m.xyz-x)>width/pc.theta+length(m.xyz-center)){forceFrom(force,m.xyz-x,m.w);continue;}
+            if(!owns&&pc.theta>0.&&length(m.xyz-x)>width/pc.theta+length(m.xyz-center)){forceFrom(force,potential,m.xyz-x,m.w);continue;}
             for(uint k=0u;k<8u;k++){if(size>=43u){atomicOr(status.x,2u);break;}todo[size++]=uvec2(8u*prefix+k,level+1u);}
         }
-        if(any(isnan(force))||any(isinf(force))){atomicOr(status.x,4u);force=vec3(0);}
-        result[target]=vec4(force,0.);
+        if(any(isnan(force))||any(isinf(force))||!eosFinite(potential)){atomicOr(status.x,4u);force=vec3(0);}
+        result[target]=vec4(force,0.);hydro[target].z=potential;
     }else if(pc.stage==12u){
         if(i>=pc.n||low.w!=0u||(pc.level==1u&&control.z==1u))return;
         // Same range index for the SPH density/force stages. Report a
@@ -172,7 +173,7 @@ void main(){
         if(!mat.valid||!eosFinite(mat.pressure)||!eosFinite(mat.sound)){atomicOr(status.x,32u);return;}
         p[target].therm.xyz=vec3(rho,mat.pressure,mat.temperature);
         float div=abs(divergence)/rho,rot=length(curl)/rho;
-        hydro[target]=vec2(mat.sound,div/max(div+rot+.0001*mat.sound/h,1e-20));
+        hydro[target].xy=vec2(mat.sound,div/max(div+rot+.0001*mat.sound/h,1e-20));
     }else if(pc.stage==16u){
         if(control.x!=0u)return;
         vec3 metric=vec3(0);
@@ -246,5 +247,34 @@ void main(){
     }else if(pc.stage==25u){
         // Publish density-stage failures before a barrier-using force group.
         if(i==0u&&status.x!=0u){control.x|=4u;control.w|=status.x;}
+    }else if(pc.stage==26u){
+        // Reuse the now-idle radix scratch (16 words/group). This is after
+        // the last sorted-key read and before the next radix pass.
+        if(control.x!=0u||(pc.level==0u&&stepData.x>0.))return;
+        vec4 sums=vec4(0),scale=vec4(0);
+        if(i<pc.n){
+            float m=p[i].pos.w,kin=.5*m*dot(p[i].vel.xyz,p[i].vel.xyz),thermal=m*p[i].vel.w,grav=.5*m*hydro[i].z;
+            vec3 angular=m*cross(p[i].pos.xyz,p[i].vel.xyz);
+            sums=vec4(kin+thermal+grav,angular);
+            scale=vec4(kin+abs(thermal)+abs(grav),length(angular),0,0);
+        }
+        diagSum[lane]=sums;diagScale[lane]=scale;barrier();
+        for(uint stride=32u;stride>0u;stride>>=1u){
+            if(lane<stride){diagSum[lane]+=diagSum[lane+stride];diagScale[lane]+=diagScale[lane+stride];}barrier();
+        }
+        if(lane==0u){uint at=8u*g;for(uint k=0u;k<4u;k++){offsets[at+k]=floatBitsToUint(diagSum[0][k]);offsets[at+k+4u]=floatBitsToUint(diagScale[0][k]);}}
+    }else if(pc.stage==27u){
+        if(i!=0u||control.x!=0u||(pc.level==0u&&stepData.x>0.))return;
+        vec4 totals=vec4(0),scale=vec4(0),corr=vec4(0),scorr=vec4(0);
+        for(uint g=0u;g<pc.groups;g++){
+            uint at=8u*g;
+            vec4 part=uintBitsToFloat(uvec4(offsets[at],offsets[at+1u],offsets[at+2u],offsets[at+3u]));
+            vec4 weights=uintBitsToFloat(uvec4(offsets[at+4u],offsets[at+5u],offsets[at+6u],offsets[at+7u]));
+            vec4 y=part-corr,now=totals+y;corr=(now-totals)-y;totals=now;
+            y=weights-scorr;now=scale+y;scorr=(now-scale)-y;scale=now;
+        }
+        bool finite=!any(isnan(totals))&&!any(isinf(totals))&&!any(isnan(scale))&&!any(isinf(scale));
+        if(pc.level==0u){baseline=totals;diagnosticMeta=vec4(scale.xy,finite?1.:0.,0.);}
+        else {diagnostics=totals;diagnosticMeta.w=finite?1.:0.;}
     }
 }

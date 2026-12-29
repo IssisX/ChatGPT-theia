@@ -46,9 +46,11 @@ internal object Native {
     external fun frame(p: Long, running: Boolean, yaw: Float, pitch: Float, zoom: Float, view: Int, heat: Int): Float
     external fun frameError(p: Long): String?
     external fun contactMph(p: Long): Float
+    external fun energyDrift(p: Long): Float
+    external fun angularDrift(p: Long): Float
 }
 data class ImpactSetup(val count: Int=4096, val angle: Float=45f,val speed: Float=1.1f,val ratio:Float=.12f,val core:Float=.31f,val seed:Int=17,val spin:Float=0f)
-data class FrameStatus(val time:Float=0f,val fps:Float=0f,val ready:Boolean=false,val error:String?=null,val contactMph:Float=0f,val applied:ImpactSetup?=null)
+data class FrameStatus(val time:Float=0f,val fps:Float=0f,val ready:Boolean=false,val error:String?=null,val contactMph:Float=0f,val applied:ImpactSetup?=null,val energyDrift:Float=Float.NaN,val angularDrift:Float=Float.NaN)
 
 private class Simulation(context:Context, private val status:(FrameStatus)->Unit) {
     private val app=context.applicationContext
@@ -98,7 +100,8 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
                         count=0;lastReport=now
                         val t=lastTime
                         val mph=Native.contactMph(ptr);val actual=applied
-                        main.post{status(FrameStatus(t,fps,true,refusal,mph,actual))}
+                        val energy=Native.energyDrift(ptr);val angular=Native.angularDrift(ptr)
+                        main.post{status(FrameStatus(t,fps,true,refusal,mph,actual,energy,angular))}
                     }
                 }
                 handler.postDelayed(this,if(foreground) 8L else 250L)
@@ -218,6 +221,12 @@ class MainActivity:ComponentActivity(){
                             Text(if(playing)"PAUSE" else if(frame.time>0)"RESUME" else "START",fontSize=18.sp,fontWeight=FontWeight.Bold)
                         }
                         if(frame.time>0||dirty)OutlinedButton(onClick={change(setup)},modifier=Modifier.fillMaxWidth()){Text("New crash")}
+                        if(frame.time>0f){
+                            val e=if(frame.energyDrift.isFinite())"%+.4f%%".format(frame.energyDrift) else "—"
+                            val a=if(frame.angularDrift.isFinite())"%.4f%%".format(frame.angularDrift) else "—"
+                            Text("Energy drift $e · Angular drift $a",fontSize=12.sp,color=Ink)
+                            Text("Tree estimate · — means the reference is near zero or unavailable",fontSize=10.sp,color=Muted)
+                        }
                         Text("View",color=Muted,fontSize=11.sp)
                         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(5.dp)){
                             listOf("Heat","Material","Speed","Heat band").forEachIndexed{i,name->
