@@ -6,6 +6,24 @@ on:
 permissions:
   contents: read
 jobs:
+  material-data:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: table
+        with:
+          path: /tmp/theia-aneos.bin
+          key: aneos-v1-${{ hashFiles('tools/pack_eos.py') }}
+      - if: steps.table.outputs.cache-hit != 'true'
+        run: python3 tools/pack_eos.py --sources /tmp/aneos-source --output /tmp/theia-aneos.bin
+      - name: Check pinned packed material data
+        run: echo 'dfe59b9c2545123aed903edac7bdd12ec8f7c27de1041276877c871347a72a5a  /tmp/theia-aneos.bin' | sha256sum --check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: theia-material-data
+          path: /tmp/theia-aneos.bin
+          retention-days: 1
   native-reference:
     runs-on: ubuntu-latest
     steps:
@@ -17,9 +35,15 @@ jobs:
           g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/gravity_tree_test.cpp app/src/main/cpp/gravity_tree.cpp app/src/main/cpp/physics.cpp -o /tmp/gravity-tree-test
           /tmp/gravity-tree-test
   gpu-validation:
+    needs: material-data
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: theia-material-data
+          path: /tmp
+      - run: echo 'dfe59b9c2545123aed903edac7bdd12ec8f7c27de1041276877c871347a72a5a  /tmp/theia-aneos.bin' | sha256sum --check
       - name: Install CPU Vulkan and validation layers
         run: sudo apt-get update && sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers glslc spirv-tools
       - name: Execute actual solver with synchronization validation
@@ -30,11 +54,12 @@ jobs:
           /tmp/vulkan-test /tmp/solver.spv
       - name: Verify 250k spatial gravity and adaptive SPH step
         run: |
-          glslc --target-env=vulkan1.0 app/src/main/shaders/spatial.comp -o /tmp/spatial.spv
+          glslc --target-env=vulkan1.0 -Iapp/src/main/shaders app/src/main/shaders/spatial.comp -o /tmp/spatial.spv
           spirv-val --target-env vulkan1.0 /tmp/spatial.spv
-          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_spatial_test.cpp app/src/main/cpp/physics.cpp -lvulkan -o /tmp/spatial-test
-          /tmp/spatial-test /tmp/spatial.spv
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_spatial_test.cpp app/src/main/cpp/physics.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp -lvulkan -o /tmp/spatial-test
+          /tmp/spatial-test /tmp/spatial.spv /tmp/theia-aneos.bin
   android:
+    needs: material-data
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -48,6 +73,13 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1'
+      - uses: actions/download-artifact@v4
+        with:
+          name: theia-material-data
+          path: /tmp
+      - run: echo 'dfe59b9c2545123aed903edac7bdd12ec8f7c27de1041276877c871347a72a5a  /tmp/theia-aneos.bin' | sha256sum --check
+      - name: Package generated material data
+        run: mkdir -p app/src/main/assets && cp /tmp/theia-aneos.bin app/src/main/assets/aneos.bin
       - name: Build arm64 APK (unsigned verification artifact, not a phone release)
         run: gradle --no-daemon :app:assembleRelease
       - uses: actions/upload-artifact@v4

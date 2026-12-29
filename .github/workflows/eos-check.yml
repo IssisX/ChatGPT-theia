@@ -17,16 +17,12 @@ jobs:
           key: aneos-v1-${{ hashFiles('tools/pack_eos.py') }}
       - if: steps.table.outputs.cache-hit != 'true'
         run: python3 tools/pack_eos.py --sources /tmp/aneos-source --output /tmp/theia-aneos.bin
-      - name: Check packed data and differentiated particle placement
-        run: |
-          echo 'dfe59b9c2545123aed903edac7bdd12ec8f7c27de1041276877c871347a72a5a  /tmp/theia-aneos.bin' | sha256sum --check
-          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/profile_scene_test.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp -o /tmp/profile-scene
-          /tmp/profile-scene /tmp/theia-aneos.bin
+      - run: echo 'dfe59b9c2545123aed903edac7bdd12ec8f7c27de1041276877c871347a72a5a  /tmp/theia-aneos.bin' | sha256sum --check
       - name: Install CPU Vulkan and shader tools
         run: sudo apt-get update && sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers glslc spirv-tools
-      - name: Compare GPU lookup to verified CPU reference
+      - name: Run full material hydrodynamics step at 4k and 250k
         run: |
-          glslc --target-env=vulkan1.0 -Iapp/src/main/shaders native-tests/eos_probe.comp -o /tmp/eos-probe.spv
-          spirv-val --target-env vulkan1.0 /tmp/eos-probe.spv
-          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_eos_test.cpp -lvulkan -o /tmp/vulkan-eos
-          /tmp/vulkan-eos /tmp/eos-probe.spv /tmp/theia-aneos.bin
+          glslc --target-env=vulkan1.0 -Iapp/src/main/shaders app/src/main/shaders/spatial.comp -o /tmp/spatial.spv
+          spirv-val --target-env vulkan1.0 /tmp/spatial.spv
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_spatial_test.cpp app/src/main/cpp/physics.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp -lvulkan -o /tmp/spatial-test
+          /tmp/spatial-test /tmp/spatial.spv /tmp/theia-aneos.bin

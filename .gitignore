@@ -9,3 +9,6 @@ local.properties
 *.apk
 *.aab
 *.zip
+
+# Generated, source-pinned ANEOS table
+app/src/main/assets/aneos.bin

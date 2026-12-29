@@ -2,7 +2,7 @@
 #include <cstdint>
 
 namespace impact {
-inline constexpr uint32_t spatialCells=262144,spatialNodes=299593,spatialBindingCount=9;
+inline constexpr uint32_t spatialCells=262144,spatialNodes=299593,spatialBindingCount=11;
 inline constexpr uint32_t blocks(uint32_t n){return (n+63u)/64u;}
 struct SpatialPush {
     uint32_t n,groups,stage,shift,level;
@@ -14,7 +14,7 @@ struct SpatialState {
     float domain[4];
     uint32_t status[4];
     float stepData[4]; // time, dt, smoothing length, reserved
-    uint32_t control[4]; // refusal flags, max neighbors, occupancy accepted, reserved
+    uint32_t control[4]; // refusal flags, max neighbors, occupancy accepted, persisted numerical refusal bits
 };
 static_assert(sizeof(SpatialState)==96);
 
@@ -36,7 +36,7 @@ void spatialStep(uint32_t n,Dispatch&& stage){
     auto fluid=[&](uint32_t half){
         spatialTree(n,stage);
         for(int retry=0;retry<3;retry++){stage(12,groups,0,1);stage(13,1,0,0);}
-        stage(12,groups,0,1);stage(14,1,0,0);stage(15,groups,0,0);stage(16,groups,0,0);stage(17,1,0,half);
+        stage(12,groups,0,1);stage(14,1,0,0);stage(15,groups,0,0);stage(25,1,0,0);stage(16,groups,0,0);stage(17,1,0,half);
     };
     stage(20,1,0,0);stage(21,groups,0,0);
     fluid(0);stage(18,groups,0,0);stage(22,1,0,0);

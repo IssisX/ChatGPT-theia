@@ -1,6 +1,7 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // Deterministic spatial index and implicit octree on the GPU.
-// 64^3 Morton cells; 299593 nodes; 9 storage buffers; no float atomics.
+// 64^3 Morton cells; 299593 nodes; 11 storage buffers; no float atomics.
 // Stage order: clear bounds, bounds reduction, domain, keys,
 // five stable radix passes, ranges, leaf moments, six parent levels,
 // force traversal. Neighbor occupancy gate uses the same index.
@@ -18,6 +19,9 @@ layout(std430,set=0,binding=5) buffer MassTree { vec4 moments[]; }; // center of
 layout(std430,set=0,binding=6) buffer Global { uvec4 low; uvec4 high; vec4 domain; uvec4 status; vec4 stepData; uvec4 control; }; // low.w: invalid input, high.w: max neighbor count, status.x: traversal errors
 layout(std430,set=0,binding=7) buffer Results { vec4 result[]; }; // accel.xyz, neighbor count
 layout(std430,set=0,binding=8) buffer Backup { Particle saved[]; };
+layout(std430,set=0,binding=9) readonly buffer MaterialTable { uint eosWords[]; };
+layout(std430,set=0,binding=10) buffer Hydro { vec2 hydro[]; }; // sound speed, viscosity limiter
+#include "eos.glsl"
 layout(push_constant) uniform Push { uint n;uint groups;uint stage;uint shift;uint level;float theta;float soft;float h; } pc;
 shared vec3 mins[64],maxs[64];
 shared uint bins[16],digits[64];
@@ -150,22 +154,31 @@ void main(){
         if(i>=pc.n||control.x!=0u)return;
         uint target=b[i].y;vec3 x=p[target].pos.xyz;float h=stepData.z,reach=2.*h;
         ivec3 from=ivec3(cellAt(x-vec3(reach))),to=ivec3(cellAt(x+vec3(reach)));
-        float rho=0.;
+        float rho=0.,divergence=0.;vec3 curl=vec3(0);
         for(int z=from.z;z<=to.z;z++)for(int y=from.y;y<=to.y;y++)for(int xx=from.x;xx<=to.x;xx++){
             uvec2 span=ranges[morton(uvec3(xx,y,z))];
-            for(uint k=span.x;k<span.y;k++){uint j=b[k].y;rho+=p[j].pos.w*kernel(length(x-p[j].pos.xyz),h);}
+            for(uint k=span.x;k<span.y;k++){
+                uint j=b[k].y;vec3 d=x-p[j].pos.xyz;float r=length(d),m=p[j].pos.w;
+                rho+=m*kernel(r,h);
+                if(j!=target&&r>1e-6&&r<reach){
+                    vec3 g=d*(grad(r,h)/r),dv=p[j].vel.xyz-p[target].vel.xyz;
+                    divergence+=m*dot(dv,g);curl+=m*cross(dv,g);
+                }
+            }
         }
-        rho=max(rho,1e-5);
-        // Provisional pressure law shared with the exact reference. A measured
-        // multiphase EOS has not been integrated or claimed yet.
-        float rest=mix(.18,.36,p[target].therm.w);
-        p[target].therm.x=rho;p[target].therm.y=max(.045*rest*(pow(max(rho/rest,0.),2.)-1.),0.);
+        if(!eosFinite(rho)||rho<=0.||!eosFinite(divergence)||badVec(curl)){atomicOr(status.x,32u);return;}
+        if(p[target].therm.w!=0.&&p[target].therm.w!=1.){atomicOr(status.x,32u);return;}
+        EosSample mat=eosRhoEnergy(uint(p[target].therm.w),rho,p[target].vel.w);
+        if(!mat.valid||!eosFinite(mat.pressure)||!eosFinite(mat.sound)){atomicOr(status.x,32u);return;}
+        p[target].therm.xyz=vec3(rho,mat.pressure,mat.temperature);
+        float div=abs(divergence)/rho,rot=length(curl)/rho;
+        hydro[target]=vec2(mat.sound,div/max(div+rot+.0001*mat.sound/h,1e-20));
     }else if(pc.stage==16u){
         if(control.x!=0u)return;
         vec3 metric=vec3(0);
         if(i<pc.n){
             uint target=b[i].y;vec3 x=p[target].pos.xyz,accel=result[target].xyz;float heat=0.,h=stepData.z,reach=2.*h;
-            float rhoi=max(p[target].therm.x,1e-5),pi=p[target].therm.y;
+            float rhoi=p[target].therm.x,pi=p[target].therm.y;
             ivec3 from=ivec3(cellAt(x-vec3(reach))),to=ivec3(cellAt(x+vec3(reach)));
             for(int z=from.z;z<=to.z;z++)for(int y=from.y;y<=to.y;y++)for(int xx=from.x;xx<=to.x;xx++){
                 uvec2 span=ranges[morton(uvec3(xx,y,z))];
@@ -173,15 +186,21 @@ void main(){
                     uint j=b[k].y;if(j==target)continue;
                     vec3 d=x-p[j].pos.xyz;float r2=dot(d,d),r=sqrt(r2);
                     if(r>=reach||r<=1e-6)continue;
-                    float rhoj=max(p[j].therm.x,1e-5),pj=p[j].therm.y;
+                    float rhoj=p[j].therm.x,pj=p[j].therm.y;
                     vec3 dv=p[target].vel.xyz-p[j].vel.xyz,g=d*(grad(r,h)/r);
-                    float mu=dot(dv,d),vis=mu<0.?(-.08*h*mu/(r2+.01*h*h))/(.5*(rhoi+rhoj)):0.;
-                    accel-=p[j].pos.w*(pi/(rhoi*rhoi)+pj/(rhoj*rhoj)+vis)*g;
-                    heat+=.5*p[j].pos.w*max(vis*dot(dv,g),0.);
+                    float mu=h*dot(dv,d)/(r2+.01*h*h);
+                    float cbar=.5*(hydro[target].x+hydro[j].x);
+                    float limiter=.5*(hydro[target].y+hydro[j].y);
+                    float vis=mu<0.?limiter*(-cbar*mu+2.*mu*mu)/(.5*(rhoi+rhoj)):0.;
+                    float selfP=pi/(rhoi*rhoi),otherP=pj/(rhoj*rhoj);
+                    accel-=p[j].pos.w*(selfP+otherP+vis)*g;
+                    // Symmetric pressure force, compatible density-energy
+                    // work; viscous dissipation heats rather than vanishes.
+                    heat+=p[j].pos.w*(selfP+.5*vis)*dot(dv,g);
                 }
             }
             if(badVec(accel)||isnan(heat)||isinf(heat)||badVec(p[target].vel.xyz))atomicOr(status.x,8u);
-            else {metric=vec3(length(accel),length(p[target].vel.xyz),0.);if(badVec(metric))atomicOr(status.x,8u);}
+            else {metric=vec3(length(accel),length(p[target].vel.xyz)+hydro[target].x,0.);if(badVec(metric))atomicOr(status.x,8u);}
             result[target]=vec4(accel,heat);
         }
         maxs[lane]=metric;barrier();
@@ -189,38 +208,43 @@ void main(){
         if(lane==0u){atomicMax(status.y,floatBitsToUint(maxs[0].x));atomicMax(status.z,floatBitsToUint(maxs[0].y));}
     }else if(pc.stage==17u){
         if(i==0u){
-            if(status.x!=0u)control.x|=4u;
+            if(status.x!=0u){control.x|=4u;control.w|=status.x;}
             if(pc.level==0u&&control.x==0u){
                 float acc=max(uintBitsToFloat(status.y),1e-8),speed=max(uintBitsToFloat(status.z),1e-8);
-                stepData.y=min(.002,min(.25*sqrt(stepData.z/acc),.25*stepData.z/(speed+.5)));
+                stepData.y=min(.002,min(.25*sqrt(stepData.z/acc),.25*stepData.z/speed));
                 if(isnan(stepData.y)||isinf(stepData.y)||stepData.y<=0.)control.x|=4u;
             }
         }
     }else if(pc.stage==18u){
         if(i>=pc.n||control.x!=0u)return;
         p[i].vel.xyz+=result[i].xyz*(.5*stepData.y);
+        p[i].vel.w+=result[i].w*(.5*stepData.y);
         p[i].pos.xyz+=p[i].vel.xyz*stepData.y;
-        if(badVec(p[i].pos.xyz)||badVec(p[i].vel.xyz))atomicOr(status.x,16u);
+        if(badVec(p[i].pos.xyz)||badVec(p[i].vel.xyz)||!eosFinite(p[i].vel.w)||p[i].vel.w<0.)atomicOr(status.x,16u);
     }else if(pc.stage==19u){
         if(i>=pc.n||control.x!=0u)return;
         p[i].vel.xyz+=result[i].xyz*(.5*stepData.y);
-        p[i].vel.w=max(.001,p[i].vel.w+stepData.y*(result[i].w-.0001*p[i].vel.w));
-        p[i].therm.z=clamp(p[i].vel.w*150000.,100.,50000.);
-        if(badVec(p[i].vel.xyz)||isnan(p[i].vel.w)||isinf(p[i].vel.w))atomicOr(status.x,16u);
+        p[i].vel.w+=result[i].w*(.5*stepData.y);
+        EosSample mat=eosRhoEnergy(uint(p[i].therm.w),p[i].therm.x,p[i].vel.w);
+        if(badVec(p[i].vel.xyz)||!mat.valid||!eosFinite(mat.pressure)||!eosFinite(mat.temperature))atomicOr(status.x,32u);
+        else p[i].therm.yz=vec2(mat.pressure,mat.temperature);
     }else if(pc.stage==20u){
         if(i==0u){stepData.y=0.;stepData.z=pc.h;control=uvec4(0);}
     }else if(pc.stage==21u){
         if(i<pc.n)saved[i]=p[i];
     }else if(pc.stage==22u){
         // Promote drift failure before the second tree rebuild clears status.
-        if(i==0u&&status.x!=0u)control.x|=4u;
+        if(i==0u&&status.x!=0u){control.x|=4u;control.w|=status.x;}
     }else if(pc.stage==23u){
         if(i==0u){
-            if(status.x!=0u)control.x|=4u;
+            if(status.x!=0u){control.x|=4u;control.w|=status.x;}
             if(control.x==0u)stepData.x+=stepData.y;
         }
     }else if(pc.stage==24u){
         // A refused step leaves exactly the previous state, not a half kick.
         if(i<pc.n&&control.x!=0u)p[i]=saved[i];
+    }else if(pc.stage==25u){
+        // Publish density-stage failures before a barrier-using force group.
+        if(i==0u&&status.x!=0u){control.x|=4u;control.w|=status.x;}
     }
 }

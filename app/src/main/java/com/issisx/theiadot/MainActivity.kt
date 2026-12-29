@@ -45,9 +45,10 @@ internal object Native {
     external fun reset(p: Long, n: Int, angle: Float, speed: Float, ratio: Float, core: Float, seed: Int, spin: Float)
     external fun frame(p: Long, running: Boolean, yaw: Float, pitch: Float, zoom: Float, view: Int, heat: Int): Float
     external fun frameError(p: Long): String?
+    external fun contactMph(p: Long): Float
 }
 data class ImpactSetup(val count: Int=4096, val angle: Float=45f,val speed: Float=1.1f,val ratio:Float=.12f,val core:Float=.31f,val seed:Int=17,val spin:Float=0f)
-data class FrameStatus(val time:Float=0f,val fps:Float=0f,val ready:Boolean=false,val error:String?=null)
+data class FrameStatus(val time:Float=0f,val fps:Float=0f,val ready:Boolean=false,val error:String?=null,val contactMph:Float=0f,val applied:ImpactSetup?=null)
 
 private class Simulation(context:Context, private val status:(FrameStatus)->Unit) {
     private val app=context.applicationContext
@@ -69,6 +70,7 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
     private var count=0
     private var lastTime=0f
     private var failure:String?=null
+    private var applied:ImpactSetup?=null
     private val pm=app.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val listener=PowerManager.OnThermalStatusChangedListener{thermal=it}
     init{
@@ -95,7 +97,8 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
                         val fps=if(lastReport==0L)0f else count*1000f/(now-lastReport)
                         count=0;lastReport=now
                         val t=lastTime
-                        main.post{status(FrameStatus(t,fps,true,refusal))}
+                        val mph=Native.contactMph(ptr);val actual=applied
+                        main.post{status(FrameStatus(t,fps,true,refusal,mph,actual))}
                     }
                 }
                 handler.postDelayed(this,if(foreground) 8L else 250L)
@@ -125,7 +128,7 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
         setup=p; running=false
         handler.removeCallbacksAndMessages(previewToken)
         handler.postAtTime({
-            if(ptr!=0L&&!stopped)try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);failure=null;lastTime=0f;handler.removeCallbacks(loop);if(attached)handler.post(loop);main.post{status(FrameStatus(0f,0f,attached,null))}}catch(t:Throwable){reportFailure(t)}
+            if(ptr!=0L&&!stopped)try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);applied=p;failure=null;lastTime=0f;handler.removeCallbacks(loop);if(attached)handler.post(loop);val mph=Native.contactMph(ptr);main.post{status(FrameStatus(0f,0f,attached,null,mph,p))}}catch(t:Throwable){reportFailure(t)}
         },previewToken,android.os.SystemClock.uptimeMillis()+100)
     }
     private val previewToken=Any()
@@ -134,7 +137,7 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
             if(attached&&failure==null){
                 // Never start before a pending preview has been applied.
                 handler.removeCallbacksAndMessages(previewToken)
-                if(lastTime==0f){val p=setup;try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin)}catch(t:Throwable){reportFailure(t);return@post}}
+                if(lastTime==0f){val p=setup;try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);applied=p}catch(t:Throwable){reportFailure(t);return@post}}
                 running=true
             }
         }
@@ -207,7 +210,7 @@ class MainActivity:ComponentActivity(){
                     Column(mod.background(Background).padding(horizontal=18.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(9.dp)){
                         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween){
                             Text("IMPACT INSTRUMENT",fontSize=11.sp,letterSpacing=2.sp,color=Muted)
-                            Text("0.2.0 · "+(if(setup.count>8192)"Tree solver" else "Reference solver"),fontSize=10.sp,color=Muted)
+                            Text("0.3.0 · ANEOS tree solver",fontSize=10.sp,color=Muted)
                         }
                         Button(enabled=frame.ready,onClick={
                             if(playing){sim.pause();playing=false}else{sim.start();playing=true;dirty=true}
@@ -217,7 +220,7 @@ class MainActivity:ComponentActivity(){
                         if(frame.time>0||dirty)OutlinedButton(onClick={change(setup)},modifier=Modifier.fillMaxWidth()){Text("New crash")}
                         Text("View",color=Muted,fontSize=11.sp)
                         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(5.dp)){
-                            listOf("Heat","Material","Speed","Phase").forEachIndexed{i,name->
+                            listOf("Heat","Material","Speed","Heat band").forEachIndexed{i,name->
                                 FilterChip(selected=view==i,onClick={view=i;sim.view=i},label={Text(name,fontSize=11.sp)},modifier=Modifier.weight(1f))
                             }
                         }
@@ -230,8 +233,8 @@ class MainActivity:ComponentActivity(){
                             }
                             Text("Presets describe input, not verified moon outcomes.",fontSize=11.sp,color=Muted)
                             Setting("Impact angle","%.0f°".format(setup.angle),setup.angle,0f..85f){change(setup.copy(angle=it))}
-                            val mph=setup.speed*sqrt(2*(1+setup.ratio)/(1+Math.cbrt(setup.ratio.toDouble()))).toFloat()*17694f
-                            Setting("Contact speed","%,.0f mph".format(mph),setup.speed,.75f..2f){change(setup.copy(speed=it))}
+                            val mph=if(frame.applied==setup&&frame.contactMph>0f)"%,.0f mph".format(frame.contactMph) else "Calculating…"
+                            Setting("Contact speed",mph,setup.speed,.75f..2f){change(setup.copy(speed=it))}
                             Setting("Mass ratio","%.2f".format(setup.ratio),setup.ratio,.03f..1f){change(setup.copy(ratio=it))}
                             Setting("Iron core","%.0f%%".format(setup.core*100),setup.core,.10f..0.65f){change(setup.copy(core=it))}
                             Setting("Spin","%.2f".format(setup.spin),setup.spin,-0.6f..0.6f){change(setup.copy(spin=it))}
@@ -242,12 +245,12 @@ class MainActivity:ComponentActivity(){
                             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(7.dp)){
                                 listOf(32000,100000,250000).forEach{n->FilterChip(selected=setup.count==n,onClick={change(setup.copy(count=n))},label={Text("%,d".format(n))},modifier=Modifier.weight(1f))}
                             }
-                            if(setup.count>8192)Text("Tree gravity · adaptive step · 250k tested on software Vulkan; phone speed not proven.",fontSize=11.sp,color=Muted)
+                            Text("Tree gravity · adaptive step · phone speed not proven.",fontSize=11.sp,color=Muted)
                             OutlinedButton(onClick={change(setup.copy(seed=setup.seed+1))},modifier=Modifier.fillMaxWidth()){Text("New seed ${setup.seed}")}
                         }else{
-                            Text((if(setup.count>8192)"GPU tree solver" else "Exact pairwise GPU reference")+" · ${setup.count} particles",color=Muted,fontSize=12.sp)
+                            Text("GPU ANEOS tree solver · ${setup.count} particles",color=Muted,fontSize=12.sp)
                         }
-                        Text("Thermal pressure law is provisional. Measured rock EOS, replay and physical Fold performance are not proven.",fontSize=11.sp,color=Muted)
+                        Text("ANEOS material data: Dou 2024 (CC BY 4.0). Phase fractions, radiative cooling, replay and Fold performance are not proven.",fontSize=11.sp,color=Muted)
                         Spacer(Modifier.height(14.dp))
                     }
                 }

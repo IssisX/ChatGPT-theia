@@ -3,6 +3,7 @@
 #include <vulkan/vulkan.h>
 #include "physics.h"
 #include "spatial_schedule.h"
+#include "planet_profile.h"
 #include <array>
 #include <cassert>
 #include <cstring>
@@ -26,7 +27,7 @@ static void check(VkResult r){if(r!=VK_SUCCESS)throw std::runtime_error("Vulkan 
 using Push=impact::SpatialPush;
 struct Buf {VkBuffer buffer{};VkDeviceMemory memory{};void* data{};};
 int main(int argc,char** argv){
-    if(argc!=2) return 2;
+    if(argc!=3) return 2;
     const char* layers[]={"VK_LAYER_KHRONOS_validation"};
     const char* extensions[]={VK_EXT_DEBUG_UTILS_EXTENSION_NAME,VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME};
     VkValidationFeatureEnableEXT enabled[]={VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT};
@@ -64,20 +65,26 @@ int main(int argc,char** argv){
         check(vkAllocateMemory(device,&ma,nullptr,&b.memory));check(vkBindBufferMemory(device,b.buffer,b.memory,0));check(vkMapMemory(device,b.memory,0,size,0,&b.data));return b;
     };
     constexpr uint32_t capacity=250000,cells=262144,nodes=299593,maxGroups=(capacity+63)/64;
-    assert(prop.limits.maxPerStageDescriptorStorageBuffers>=9);
+    std::ifstream eosFile(argv[2],std::ios::binary|std::ios::ate);assert(eosFile);auto eosBytes=eosFile.tellg();assert(eosBytes>0&&eosBytes%4==0);
+    std::vector<uint32_t> material(size_t(eosBytes)/4);eosFile.seekg(0);eosFile.read(reinterpret_cast<char*>(material.data()),eosBytes);assert(eosFile);
+    impact::EosTable eos(material);
+    constexpr uint32_t bindingCount=impact::spatialBindingCount;
+    assert(prop.limits.maxPerStageDescriptorStorageBuffers>=bindingCount);
     assert(prop.limits.maxComputeWorkGroupCount[0]>=4096);
-    assert(prop.limits.maxStorageBufferRange>=capacity*sizeof(impact::Particle));
-    std::array<Buf,9> buffers{
+    assert(prop.limits.maxStorageBufferRange>=std::max<uint64_t>(capacity*sizeof(impact::Particle),uint64_t(eosBytes)));
+    std::array<Buf,bindingCount> buffers{
         buffer(capacity*sizeof(impact::Particle)),buffer(capacity*8),buffer(capacity*8),
-        buffer(maxGroups*16*4),buffer(cells*8),buffer(nodes*16),buffer(96),buffer(capacity*16),buffer(capacity*sizeof(impact::Particle))};
-    VkDescriptorSetLayoutBinding bindings[9]{};
-    for(uint32_t i=0;i<9;i++)bindings[i]={i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
-    VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};sl.bindingCount=9;sl.pBindings=bindings;VkDescriptorSetLayout setLayout{};check(vkCreateDescriptorSetLayout(device,&sl,nullptr,&setLayout));
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,9};VkDescriptorPoolCreateInfo pd{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pd.maxSets=1;pd.poolSizeCount=1;pd.pPoolSizes=&ps;VkDescriptorPool pool{};check(vkCreateDescriptorPool(device,&pd,nullptr,&pool));
+        buffer(maxGroups*16*4),buffer(cells*8),buffer(nodes*16),buffer(96),buffer(capacity*16),buffer(capacity*sizeof(impact::Particle)),
+        buffer(eosBytes),buffer(capacity*8)};
+    std::memcpy(buffers[9].data,material.data(),size_t(eosBytes));
+    VkDescriptorSetLayoutBinding bindings[bindingCount]{};
+    for(uint32_t i=0;i<bindingCount;i++)bindings[i]={i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+    VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};sl.bindingCount=bindingCount;sl.pBindings=bindings;VkDescriptorSetLayout setLayout{};check(vkCreateDescriptorSetLayout(device,&sl,nullptr,&setLayout));
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,bindingCount};VkDescriptorPoolCreateInfo pd{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pd.maxSets=1;pd.poolSizeCount=1;pd.pPoolSizes=&ps;VkDescriptorPool pool{};check(vkCreateDescriptorPool(device,&pd,nullptr,&pool));
     VkDescriptorSetAllocateInfo sa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};sa.descriptorPool=pool;sa.descriptorSetCount=1;sa.pSetLayouts=&setLayout;VkDescriptorSet set{};check(vkAllocateDescriptorSets(device,&sa,&set));
-    VkDescriptorBufferInfo infos[9]{};VkWriteDescriptorSet w[9]{};
-    for(uint32_t i=0;i<9;i++){infos[i]={buffers[i].buffer,0,VK_WHOLE_SIZE};w[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;w[i].dstSet=set;w[i].dstBinding=i;w[i].descriptorCount=1;w[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w[i].pBufferInfo=&infos[i];}
-    vkUpdateDescriptorSets(device,9,w,0,nullptr);
+    VkDescriptorBufferInfo infos[bindingCount]{};VkWriteDescriptorSet w[bindingCount]{};
+    for(uint32_t i=0;i<bindingCount;i++){infos[i]={buffers[i].buffer,0,VK_WHOLE_SIZE};w[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;w[i].dstSet=set;w[i].dstBinding=i;w[i].descriptorCount=1;w[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w[i].pBufferInfo=&infos[i];}
+    vkUpdateDescriptorSets(device,bindingCount,w,0,nullptr);
     VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(Push)};VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};li.setLayoutCount=1;li.pSetLayouts=&setLayout;li.pushConstantRangeCount=1;li.pPushConstantRanges=&pc;VkPipelineLayout layout{};check(vkCreatePipelineLayout(device,&li,nullptr,&layout));
     std::ifstream in(argv[1],std::ios::binary|std::ios::ate);assert(in);auto bytes=in.tellg();assert(bytes>0&&bytes%4==0);std::vector<uint32_t> spv(size_t(bytes)/4);in.seekg(0);in.read(reinterpret_cast<char*>(spv.data()),bytes);assert(in);
     VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};sm.codeSize=size_t(bytes);sm.pCode=spv.data();VkShaderModule shader{};check(vkCreateShaderModule(device,&sm,nullptr,&shader));
@@ -95,7 +102,7 @@ int main(int argc,char** argv){
         // their initially being zeroed by a driver.
         std::memset(buffers[1].data,0xA5,count*8);std::memset(buffers[2].data,0xA5,count*8);
         std::memset(buffers[3].data,0xA5,groups*16*4);std::memset(buffers[4].data,0xA5,cells*8);
-        std::memset(buffers[5].data,0xA5,nodes*16);std::memset(buffers[6].data,0xA5,96);std::memset(buffers[8].data,0xA5,count*sizeof(scene[0]));
+        std::memset(buffers[5].data,0xA5,nodes*16);std::memset(buffers[6].data,0xA5,96);std::memset(buffers[8].data,0xA5,count*sizeof(scene[0]));std::memset(buffers[10].data,0xFF,count*8);
         if(integrate)static_cast<Global*>(buffers[6].data)->stepData[0]=0;
         auto* out=static_cast<impact::V4*>(buffers[7].data);for(uint32_t i=0;i<count;i++)out[i]={NAN,NAN,NAN,NAN};
         check(vkResetCommandBuffer(cmd,0));VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};check(vkBeginCommandBuffer(cmd,&begin));
@@ -122,10 +129,14 @@ int main(int argc,char** argv){
                 std::cout<<"PASS: neighbor cap refusal preserves the complete pre-step snapshot"<<std::endl;
                 return results;
             }
+            if(gl->control[0]!=0u)std::cerr<<"Refused: "<<gl->control[0]<<" status "<<gl->status[0]<<" cause "<<gl->control[3]<<" max neighbors "<<gl->control[1]<<" time "<<gl->stepData[0]<<" dt "<<gl->stepData[1]<<std::endl;
             assert(gl->control[0]==0&&gl->stepData[0]>0&&gl->stepData[0]<=.0021f&&gl->control[1]<=256);
             for(uint32_t i=0;i<count;i++){
                 std::array<float,16> raw{};std::memcpy(raw.data(),&final[i],sizeof(final[i]));for(float v:raw)assert(std::isfinite(v));
                 assert(final[i].pos.w==scene[i].pos.w&&std::memcmp(&final[i].home,&scene[i].home,16)==0);
+                auto state=eos.rhoEnergy(impact::Material(uint32_t(final[i].therm.w)),final[i].therm.x,final[i].vel.w);
+                assert(state.inRange&&std::abs(final[i].therm.z-state.temperature)<.002f*std::max(1.f,state.temperature));
+                assert(std::abs(final[i].therm.y-state.pressure)<.003f*std::max(1e-6f,state.pressure));
             }
             assert(std::memcmp(final,scene.data(),count*sizeof(scene[0]))!=0);
             std::cout<<count<<" particle adaptive KDK step: time "<<gl->stepData[0]<<", smoothing "<<gl->stepData[2]<<", max neighbors "<<gl->control[1]<<", software Vulkan "<<seconds<<"s"<<std::endl;
@@ -174,10 +185,11 @@ int main(int argc,char** argv){
     for(auto& p:cluster){p.pos.x=p.pos.y=p.pos.z=0;}
     auto c=run(cluster,.01f);for(auto a:c)assert(a.x==0&&a.y==0&&a.z==0&&a.w==64);
     cluster[0].pos.x=NAN;run(cluster,.01f,true);
-    params.count=4097;run(impact::makeScene(params),.10f,false,true);
+    auto earth=impact::hydrostaticPlanet(eos,1,params.core),theia=impact::hydrostaticPlanet(eos,params.massRatio,params.core);
+    params.count=4097;auto small=impact::profileScene(params,eos,earth,theia).particles;run(small,std::cbrt(4.19f/params.count)*1.3f,false,true);
     params.count=300;auto dense=impact::makeScene(params);for(auto& v:dense)v.pos.x=v.pos.y=v.pos.z=0.;
     run(dense,.01f,false,true,true);
-    params.count=capacity;auto large=impact::makeScene(params);run(large,.04f);run(large,.04f,false,true);
+    params.count=capacity;auto large=impact::profileScene(params,eos,earth,theia).particles;run(large,.04f);run(large,std::cbrt(4.19f/params.count)*1.3f,false,true);
     vkDestroyCommandPool(device,cmdpool,nullptr);vkDestroyPipeline(device,pipeline,nullptr);vkDestroyShaderModule(device,shader,nullptr);vkDestroyPipelineLayout(device,layout,nullptr);vkDestroyDescriptorPool(device,pool,nullptr);vkDestroyDescriptorSetLayout(device,setLayout,nullptr);
     for(auto b:buffers){vkUnmapMemory(device,b.memory);vkDestroyBuffer(device,b.buffer,nullptr);vkFreeMemory(device,b.memory,nullptr);}
     vkDestroyDevice(device,nullptr);destroyDebug(instance,messenger,nullptr);vkDestroyInstance(instance,nullptr);

@@ -25,3 +25,9 @@ The continuum reference solves dV/dm = 1/rho and dP/dm = -m/(4πr⁴), at specif
 These are continuum initial conditions, not evidence of a relaxed discrete SPH planet. Actual GPU pressure, adiabatic heating/cooling, particle placement and discrete equilibrium must still be integrated and checked together before replacing the provisional solver. No claim of phone performance or accurate phase labeling is made by this milestone.
 
 The differentiated particle initializer uses an FCC lattice warped to the mass profile, not two uniform-density spheres. Particle masses preserve both body masses and requested iron fractions. Contact speed and angular momentum are preserved in the analytic two-body approach; the initial separation is shortened for otherwise unreachable low-speed impacts. A 250,000-particle deterministic placement and eight smaller angle/speed cases pass host checks. This does not yet prove discrete SPH equilibrium or on-device rendering.
+
+## Candidate Android integration
+
+The material solver includes this same GLSL lookup in the actual spatial compute pipeline. Pressure work and limited artificial viscosity transfer mechanical energy to internal energy; sound speed enters the adaptive step bound. No guessed radiative-loss term is used. Invalid material states refuse the entire step rather than extrapolate or erase particles. All particle-count settings use the same model. Physical validation of relaxed planets, sustained impact runs, radiative cooling and device performance remains outstanding.
+
+For local Android builds, generate the same data asset: `python3 tools/pack_eos.py --sources /tmp/aneos-cache --output app/src/main/assets/aneos.bin`. The release workflow checks its published digest and packages it; never distribute a build without this asset.
