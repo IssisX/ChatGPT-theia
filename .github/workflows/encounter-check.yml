@@ -46,8 +46,10 @@ jobs:
           echo 'dfe59b9c2545123aed903edac7bdd12ec8f7c27de1041276877c871347a72a5a  /tmp/theia-aneos.bin' | sha256sum --check
           mkdir -p app/src/main/assets
           cp /tmp/theia-aneos.bin app/src/main/assets/aneos.bin
-      - name: Build exact arm64 APK
-        run: gradle --no-daemon :app:assembleRelease
+      - name: Compile shader assets outside Gradle
+        run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018" bash tools/package-shaders.sh
+      - name: Build exact arm64 APK with verified shader assets
+        run: gradle --no-daemon --max-workers=2 :app:assembleRelease -x :app:compileReleaseShaders
       - uses: actions/upload-artifact@v4
         with:
           name: theia-unsigned-verification
@@ -86,6 +88,7 @@ jobs:
           echo '9bd62b6eb2ef355ac236763a17d951a4c772907e1978c981cdf9ffff5ff65797  /tmp/preview.vert.spv' | sha256sum --check
           echo '5d6b97dfc41ff8c552da7491dac1c62b817513379d62989a4e22b9491fca74a9  /tmp/preview.frag.spv' | sha256sum --check
           echo '391c589d8ea3722137ed472cd93744815253ab0e745e81c9a25336b50eea8283  /tmp/solver.comp.spv' | sha256sum --check
+          echo 'b3ffaad2e70d0ff483db362a6ff09dba45034ea261d9affc7f700e9052759f76  /tmp/spatial.comp.spv' | sha256sum --check
           g++ -std=c++20 -O2 -pthread -Iapp/src/main/cpp native-tests/replay_ring_test.cpp app/src/main/cpp/replay_ring.cpp app/src/main/cpp/clump_analysis.cpp app/src/main/cpp/gravity_tree.cpp app/src/main/cpp/physics.cpp -lz -o /tmp/replay
           /tmp/replay
           g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/run_snapshot_test.cpp app/src/main/cpp/run_snapshot.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp -lz -o /tmp/snapshot
