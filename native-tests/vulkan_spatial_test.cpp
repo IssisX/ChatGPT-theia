@@ -3,6 +3,7 @@
 #include <vulkan/vulkan.h>
 #include "physics.h"
 #include "spatial_schedule.h"
+#include "gpu_timing.h"
 #include "planet_profile.h"
 #include "run_snapshot.h"
 #include <unistd.h>
@@ -31,6 +32,7 @@ struct Buf {VkBuffer buffer{};VkDeviceMemory memory{};void* data{};};
 int main(int argc,char** argv){
     if(argc!=3&&argc!=4) return 2;
     const bool continuity=argc==4&&std::string(argv[3])=="continuity";
+    const bool prefix=argc==4&&std::string(argv[3])=="prefix";
     const char* layers[]={"VK_LAYER_KHRONOS_validation"};
     const char* extensions[]={VK_EXT_DEBUG_UTILS_EXTENSION_NAME,VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME};
     VkValidationFeatureEnableEXT enabled[]={VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT};
@@ -127,13 +129,13 @@ int main(int argc,char** argv){
         if(integrate){
             auto final=static_cast<const impact::Particle*>(buffers[0].data);
             if(reject){
-                assert(gl->control[0]!=0&&gl->stepData[0]==0);
+                assert(gl->control[0]!=0&&gl->stepData[0]==0&&gl->stepData[3]>256.f);
                 assert(std::memcmp(final,scene.data(),count*sizeof(scene[0]))==0);
                 std::cout<<"PASS: neighbor cap refusal preserves the complete pre-step snapshot"<<std::endl;
                 return results;
             }
             if(gl->control[0]!=0u)std::cerr<<"Refused: "<<gl->control[0]<<" status "<<gl->status[0]<<" cause "<<gl->control[3]<<" max neighbors "<<gl->control[1]<<" time "<<gl->stepData[0]<<" dt "<<gl->stepData[1]<<std::endl;
-            assert(gl->control[0]==0&&gl->stepData[0]>0&&gl->stepData[1]<=.0021f&&gl->control[1]<=256);
+            assert(gl->control[0]==0&&gl->stepData[0]>0&&gl->stepData[1]<=.0021f&&gl->control[1]<=256&&gl->stepData[3]>=gl->control[1]);
             for(uint32_t i=0;i<count;i++){
                 std::array<float,16> raw{};std::memcpy(raw.data(),&final[i],sizeof(final[i]));for(float v:raw)assert(std::isfinite(v));
                 assert(final[i].pos.w==scene[i].pos.w&&std::memcmp(&final[i].home,&scene[i].home,16)==0);
@@ -182,7 +184,33 @@ int main(int argc,char** argv){
         return results;
     };
     impact::Params params;params.count=2049;params.seed=882;
-    if(continuity){
+    if(prefix){
+        uint32_t familyCount=0;vkGetPhysicalDeviceQueueFamilyProperties(physical,&familyCount,nullptr);std::vector<VkQueueFamilyProperties> families(familyCount);vkGetPhysicalDeviceQueueFamilyProperties(physical,&familyCount,families.data());
+        VkQueryPool query{};const auto bits=families[family].timestampValidBits;
+        if(bits){VkQueryPoolCreateInfo q{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};q.queryType=VK_QUERY_TYPE_TIMESTAMP;q.queryCount=2;check(vkCreateQueryPool(device,&q,nullptr,&query));}
+        auto* offsets=static_cast<uint32_t*>(buffers[3].data);
+        for(uint32_t groups:{1u,2u,3u,4u,5u,33u,65u,maxGroups}){
+            std::vector<uint32_t> expected(16*groups);uint32_t total=0;
+            for(uint32_t i=0;i<expected.size();i++){const uint32_t c=(i*31u+groups*13u)%65u;offsets[i]=c;expected[i]=total;total+=c;}
+            check(vkResetCommandBuffer(cmd,0));VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};check(vkBeginCommandBuffer(cmd,&bi));
+            if(query){vkCmdResetQueryPool(cmd,query,0,2);vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,query,0);}
+            barrier(VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_HOST_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT);
+            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&set,0,nullptr);
+            Push p{groups*64,groups,5,0,0,theta,soft,.1f};vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p);vkCmdDispatch(cmd,1,1,1);
+            barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_HOST_READ_BIT);
+            if(query)vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,query,1);
+            check(vkEndCommandBuffer(cmd));VkSubmitInfo sub{VK_STRUCTURE_TYPE_SUBMIT_INFO};sub.commandBufferCount=1;sub.pCommandBuffers=&cmd;
+            check(vkQueueSubmit(queue,1,&sub,VK_NULL_HANDLE));check(vkQueueWaitIdle(queue));
+            assert(std::equal(expected.begin(),expected.end(),offsets));
+            std::cout<<groups<<" groups: "<<expected.size()<<" exact offsets";
+            if(query){uint64_t ticks[2];check(vkGetQueryPoolResults(device,query,0,2,sizeof ticks,ticks,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT));
+                impact::GpuTiming timing;const uint32_t labels[]={5};assert(timing.collect(ticks,labels,bits,prop.limits.timestampPeriod,true));
+                assert(timing.solver.count==1);std::cout<<"; measured software GPU "<<timing.solver.last<<" ms";}
+            std::cout<<std::endl;
+        }
+        if(query)vkDestroyQueryPool(device,query,nullptr);else std::cout<<"Timestamp unavailable on this device\n";
+        std::cout<<"PASS exact parallel radix prefixes, including uneven chunks and full 250k capacity\n";
+    }else if(continuity){
         params.count=4097;params.seed=17;
         auto earth=impact::hydrostaticPlanet(eos,1,params.core),theia=impact::hydrostaticPlanet(eos,params.massRatio,params.core);
         auto scene=impact::profileScene(params,eos,earth,theia).particles;

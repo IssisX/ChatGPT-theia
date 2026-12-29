@@ -1,7 +1,7 @@
 name: Saved simulation and conservation
 on:
   push:
-    branches: [live-diagnostics]
+    branches: [live-diagnostics, performance-path]
   workflow_dispatch:
 permissions:
   contents: read
@@ -21,12 +21,23 @@ jobs:
       - name: Install CPU Vulkan and shader tools
         run: sudo apt-get update && sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers glslc spirv-tools zlib1g-dev
       - name: Verify exact compressed run persistence
+        if: github.ref_name != 'performance-path'
         run: |
           g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/run_snapshot_test.cpp app/src/main/cpp/run_snapshot.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp -lz -o /tmp/run-snapshot
           /tmp/run-snapshot /tmp/theia-aneos.bin
       - name: Run consecutive material steps, diagnostics and saved-frame continuation
+        if: github.ref_name != 'performance-path'
         run: |
           glslc --target-env=vulkan1.0 -Iapp/src/main/shaders app/src/main/shaders/spatial.comp -o /tmp/spatial.spv
           spirv-val --target-env vulkan1.0 /tmp/spatial.spv
           g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_spatial_test.cpp app/src/main/cpp/physics.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp app/src/main/cpp/run_snapshot.cpp -lvulkan -lz -o /tmp/spatial-test
           /tmp/spatial-test /tmp/spatial.spv /tmp/theia-aneos.bin continuity
+      - name: Verify GPU timestamp collection and stable parallel radix prefix
+        if: github.ref_name == 'performance-path'
+        run: |
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/gpu_timing_test.cpp -o /tmp/gpu-timing
+          /tmp/gpu-timing
+          glslc --target-env=vulkan1.0 -Iapp/src/main/shaders app/src/main/shaders/spatial.comp -o /tmp/spatial.spv
+          spirv-val --target-env vulkan1.0 /tmp/spatial.spv
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_spatial_test.cpp app/src/main/cpp/physics.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp app/src/main/cpp/run_snapshot.cpp -lvulkan -lz -o /tmp/spatial-test
+          /tmp/spatial-test /tmp/spatial.spv /tmp/theia-aneos.bin prefix

@@ -13,7 +13,7 @@ struct SpatialState {
     uint32_t low[4],high[4];
     float domain[4];
     uint32_t status[4];
-    float stepData[4]; // time, dt, smoothing length, reserved
+    float stepData[4]; // time, dt, smoothing length, max attempted occupancy in both halves
     uint32_t control[4]; // refusal flags, max neighbors, occupancy accepted, persisted numerical refusal bits
     float baseline[4], diagnostics[4], diagnosticMeta[4]; // E,Lx,Ly,Lz; baseline scales, baseline valid, current valid
 };

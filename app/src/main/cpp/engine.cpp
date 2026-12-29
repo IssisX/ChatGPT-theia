@@ -16,6 +16,9 @@
 #include "run_snapshot.h"
 #include "replay_ring.h"
 #include "orbit_preview.h"
+#include "gpu_timing.h"
+#include <sstream>
+#include <iomanip>
 #include <memory>
 #include <optional>
 
@@ -84,6 +87,16 @@ public:
     std::unique_ptr<impact::EosTable> eos;
     impact::PlanetProfile earthProfile,theiaProfile;float profileRatio=-1,profileCore=-1;
     uint32_t frameSerial=0;
+    VkQueryPool timestampPool=VK_NULL_HANDLE;
+    uint32_t timestampBits=0,timingCount=0;
+    float timestampNs=0;
+    std::array<uint32_t,impact::GpuTiming::capacity-1> timingLabels{};
+    bool timingOverflow=false;
+    impact::GpuTiming gpuTiming{};
+    uint64_t acceptedSteps=0,refusedSteps=0;
+    uint32_t worstNeighbors=0;
+    float lastDt=0;
+    int hottest=0;
     impact::Params params;
     float time=0,h=.16f,contactMph=0;
     float energyDrift=NAN,angularDrift=NAN;
@@ -151,7 +164,7 @@ public:
             uint32_t count=0;vkGetPhysicalDeviceQueueFamilyProperties(d,&count,nullptr);std::vector<VkQueueFamilyProperties> q(count);vkGetPhysicalDeviceQueueFamilyProperties(d,&count,q.data());
             for(uint32_t i=0;i<count;i++){
                 VkBool32 present=0;vkGetPhysicalDeviceSurfaceSupportKHR(d,i,surface,&present);
-                if(present&&(q[i].queueFlags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT))==(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT)){phys=d;family=i;break;}
+                if(present&&(q[i].queueFlags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT))==(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT)){phys=d;family=i;timestampBits=q[i].timestampValidBits;timestampNs=p.limits.timestampPeriod;break;}
             }
             if(phys)break;
         }
@@ -169,6 +182,10 @@ public:
         check(vkCreateCommandPool(device,&cp,nullptr,&cmdPool),"command pool");
         VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};ca.commandPool=cmdPool;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=1;
         check(vkAllocateCommandBuffers(device,&ca,&cmd),"command buffer");
+        if(timestampBits>0&&timestampNs>0){
+            VkQueryPoolCreateInfo q{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};q.queryType=VK_QUERY_TYPE_TIMESTAMP;q.queryCount=impact::GpuTiming::capacity;
+            if(vkCreateQueryPool(device,&q,nullptr,&timestampPool)!=VK_SUCCESS)timestampPool=VK_NULL_HANDLE;
+        }
         VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};check(vkCreateSemaphore(device,&si,nullptr,&acquired),"acquire semaphore");check(vkCreateSemaphore(device,&si,nullptr,&rendered),"render semaphore");
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};fi.flags=VK_FENCE_CREATE_SIGNALED_BIT;check(vkCreateFence(device,&fi,nullptr,&fence),"fence");
         VkDescriptorSetLayoutBinding bindings[2]={{0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_VERTEX_BIT,nullptr},{1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr}};
@@ -181,6 +198,45 @@ public:
         check(vkCreatePipelineLayout(device,&pl,nullptr,&layout),"pipeline layout");
         createPreviewGpu();
         reset(params);
+    }
+    void resetMeasurement(){gpuTiming={};acceptedSteps=refusedSteps=0;worstNeighbors=0;lastDt=0;hottest=0;}
+    void beginTiming(bool enabled){
+        timingCount=0;timingOverflow=false;
+        if(!timestampPool||!enabled)return;
+        vkCmdResetQueryPool(cmd,timestampPool,0,impact::GpuTiming::capacity);
+        vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,timestampPool,timingCount++);
+    }
+    void markTiming(uint32_t stage){
+        if(!timestampPool||!timingCount)return;
+        if(timingCount>=impact::GpuTiming::capacity){timingOverflow=true;return;}
+        timingLabels[timingCount-1]=stage;
+        vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,timestampPool,timingCount++);
+    }
+    void finishTiming(bool solving){
+        if(!timestampPool||timingOverflow||timingCount<2)return;
+        std::array<uint64_t,impact::GpuTiming::capacity> ticks{};
+        if(vkGetQueryPoolResults(device,timestampPool,0,timingCount,timingCount*sizeof(uint64_t),ticks.data(),sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS)
+            gpuTiming.collect(std::span<const uint64_t>(ticks.data(),timingCount),std::span<const uint32_t>(timingLabels.data(),timingCount-1),timestampBits,timestampNs,solving);
+    }
+    std::string diagnostic() const {
+        std::ostringstream out;out<<std::fixed<<std::setprecision(3);
+        out<<"THEIA performance report\nGPU timing sampled: first 64 solver steps, then every 16th frame; paused views sampled every 60 frames. Worst means worst measured sample.\n";
+        if(!phys){out<<"No Vulkan device active\n";return out.str();}
+        VkPhysicalDeviceProperties p{};vkGetPhysicalDeviceProperties(phys,&p);
+        out<<"GPU: "<<p.deviceName<<" | Vulkan "<<VK_VERSION_MAJOR(p.apiVersion)<<"."<<VK_VERSION_MINOR(p.apiVersion)<<"."<<VK_VERSION_PATCH(p.apiVersion)<<"\n"
+           <<"Limits: "<<p.limits.maxPerStageDescriptorStorageBuffers<<" storage buffers/stage; "<<p.limits.maxStorageBufferRange<<" bytes/buffer\n"
+           <<"Particles: "<<params.count<<"; viewport: "<<extent.width<<"x"<<extent.height<<"; surface: "<<(surfaceComposite?"supported":"unavailable")<<"\n"
+           <<"Sim time: "<<time*805./60.<<" min; accepted steps: "<<acceptedSteps<<"; refused: "<<refusedSteps<<"; last dt: "<<lastDt*805.<<" s; maximum attempted neighbors: "<<worstNeighbors<<"\n"
+           <<"Highest Android thermal status: "<<hottest<<"; energy drift (%): ";
+        if(std::isfinite(energyDrift))out<<energyDrift;else out<<"not measured";
+        out<<"; angular drift (%): ";if(std::isfinite(angularDrift))out<<angularDrift;else out<<"not measured";out<<"\n";
+        if(!error.empty())out<<"Last refusal: "<<error<<"\n";
+        if(!timestampPool){out<<"GPU hardware timestamps unavailable; no timing estimate fabricated.\n";return out.str();}
+        auto line=[&](const char* name,const impact::TimingStat& t){if(t.count)out<<name<<": last "<<t.last<<" ms; avg "<<t.average()<<" ms; worst "<<t.worst<<" ms ("<<t.count<<" samples)\n";};
+        line("Whole GPU frame",gpuTiming.frame);line("Solver work per step",gpuTiming.solver);
+        static constexpr const char* names[]={"Bounds reset","Bounds","Domain","Keys","Histogram","Radix prefix","Radix scatter","Clear ranges","Ranges","Leaf moments","Tree parents","Gravity","Neighbor counts","Neighbor retry","Neighbor gate","Density and EOS","Pressure work","Time-step gate","First kick/drift","Second kick/EOS","Step setup","Backup","Drift gate","Commit clock","Rollback gate","Density gate","Diag partials","Diag final","Picture"};
+        for(uint32_t k=0;k<=impact::GpuTiming::draw;k++)line(names[k],gpuTiming.group[k]);
+        return out.str();
     }
     void createPreviewGpu(){
         previewLines=makeBuffer(previewCapacity*sizeof(impact::PreviewSegment),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,true);
@@ -304,7 +360,7 @@ public:
         auto forecast=impact::predictApproach(initial.particles,initial.earthRadius,initial.theiaRadius);
         impact::SpatialState zero{};
         installParticles(initial.particles,zero);setPreview(forecast);
-        params=p;running=false;time=0;energyDrift=angularDrift=NAN;frameSerial=0;error.clear();
+        params=p;running=false;time=0;energyDrift=angularDrift=NAN;frameSerial=0;error.clear();resetMeasurement();
         contactMph=float(initial.contactSpeed*std::sqrt(impact::energyUnit)*2.236936292);
         h=std::cbrt(4.19f/float(params.count))*1.3f;
         replay.reset();lastCapture=-1;
@@ -356,7 +412,7 @@ public:
         impact::ApproachForecast forecast;
         if(info.time==0.f){ensureProfiles(info.params);forecast=impact::predictApproach(saved.particles,earthProfile.radius,theiaProfile.radius);}
         installParticles(saved.particles,state);setPreview(forecast);
-        params=info.params;h=info.h;time=info.time;contactMph=info.contactMph;running=false;frameSerial=0;error.clear();
+        params=info.params;h=info.h;time=info.time;contactMph=info.contactMph;running=false;frameSerial=0;error.clear();resetMeasurement();
         readDiagnostics(state);return info;
     }
     impact::SnapshotInfo openRun(const std::filesystem::path& path){
@@ -518,6 +574,7 @@ public:
             if(setPool)vkDestroyDescriptorPool(device,setPool,nullptr);
             if(setLayout)vkDestroyDescriptorSetLayout(device,setLayout,nullptr);
             if(fence)vkDestroyFence(device,fence,nullptr);if(acquired)vkDestroySemaphore(device,acquired,nullptr);if(rendered)vkDestroySemaphore(device,rendered,nullptr);
+            if(timestampPool)vkDestroyQueryPool(device,timestampPool,nullptr);timestampPool=VK_NULL_HANDLE;
             if(cmdPool)vkDestroyCommandPool(device,cmdPool,nullptr);
             vkDestroyDevice(device,nullptr);
         }
@@ -540,6 +597,7 @@ public:
             vkCmdDispatch(cmd,gx,1,1);
             memBarrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT);
+            markTiming(stage);
         };
         impact::spatialStep(params.count,dispatch);
         memBarrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_HOST_READ_BIT);
@@ -556,6 +614,9 @@ public:
         if(rr!=VK_SUCCESS&&rr!=VK_SUBOPTIMAL_KHR)check(rr,"acquire");
         check(vkResetFences(device,1,&fence),"reset fence");check(vkResetCommandBuffer(cmd,0),"reset command");
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;check(vkBeginCommandBuffer(cmd,&bi),"begin frame");
+        const bool solving=active&&!replaying&&thermal<4;
+        beginTiming(solving?(acceptedSteps+refusedSteps<64||(frameSerial&15u)==0u):(frameSerial%60u==0u));
+        hottest=std::max(hottest,thermal);
         memBarrier(VK_PIPELINE_STAGE_2_HOST_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_HOST_WRITE_BIT|VK_ACCESS_2_SHADER_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT);
         // Serious thermal state pauses rather than guessing the temperature.
@@ -595,17 +656,20 @@ public:
             vkCmdPushConstants(cmd,previewPL,VK_SHADER_STAGE_VERTEX_BIT,0,32,&guide);vkCmdDraw(cmd,6,previewCount,0,0);cmdEndRendering(cmd);
         }
         imageBarrier(images[i],VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,VK_PIPELINE_STAGE_2_NONE,0);
-        check(vkEndCommandBuffer(cmd),"end frame");
+        markTiming(impact::GpuTiming::draw);check(vkEndCommandBuffer(cmd),"end frame");
         VkPipelineStageFlags wait=VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.waitSemaphoreCount=1;submit.pWaitSemaphores=&acquired;submit.pWaitDstStageMask=&wait;submit.commandBufferCount=1;submit.pCommandBuffers=&cmd;submit.signalSemaphoreCount=1;submit.pSignalSemaphores=&rendered;
         check(vkQueueSubmit(queue,1,&submit,fence),"submit frame");
         VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};present.waitSemaphoreCount=1;present.pWaitSemaphores=&rendered;present.swapchainCount=1;present.pSwapchains=&swap;present.pImageIndices=&i;
         rr=vkQueuePresentKHR(queue,&present);if(rr==VK_ERROR_OUT_OF_DATE_KHR||rr==VK_SUBOPTIMAL_KHR)swapDirty=true;else check(rr,"present");
         // One frame in flight for the first verification build; present semaphore reuse is safe.
         check(vkQueueWaitIdle(queue),"wait presentation");
+        finishTiming(updatedSpatial);
         if(updatedSpatial){
             impact::SpatialState state{};std::memcpy(&state,spatialBuffers[5].map,sizeof(state));
             time=state.stepData[0];
-            if(state.control[0]==0u)readDiagnostics(state);
+            worstNeighbors=std::max(worstNeighbors,uint32_t(state.stepData[3]));
+            lastDt=state.stepData[1];
+            if(state.control[0]==0u){++acceptedSteps;readDiagnostics(state);}else ++refusedSteps;
             if(state.control[0]!=0u)error=(state.control[0]&2u)?"Neighbor budget exceeded; last complete state preserved":((state.control[3]&32u)?"Material state outside EOS; last complete state preserved":"Numerical step refused; last complete state preserved");else error.clear();
         }
         capture(yaw,pitch,zoom,uint32_t(view));
@@ -624,6 +688,9 @@ extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_frame(JNIEnv
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_issisx_theiadot_Native_frameError(JNIEnv* env,jobject,jlong p){auto* e=get(p);auto& error=e->error;return e->replaying||error.empty()?nullptr:env->NewStringUTF(error.c_str());}
 
+extern "C" JNIEXPORT jstring JNICALL Java_com_issisx_theiadot_Native_diagnosticReport(JNIEnv* env,jobject,jlong p){
+    try {auto s=get(p)->diagnostic();return env->NewStringUTF(s.c_str());}catch(const std::exception& e){fail(env,e);return nullptr;}
+}
 extern "C" JNIEXPORT jfloatArray JNICALL Java_com_issisx_theiadot_Native_forecast(JNIEnv* env,jobject,jlong p){
     auto* e=get(p);const jfloat values[2]={e->forecastMinutes,e->forecastMiles};auto out=env->NewFloatArray(2);if(out)env->SetFloatArrayRegion(out,0,2,values);return out;
 }

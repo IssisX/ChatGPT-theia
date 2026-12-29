@@ -2,6 +2,8 @@ package com.issisx.theiadot
 
 import android.app.Activity
 import android.content.Context
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.res.AssetManager
 import android.os.Bundle
 import android.os.Handler
@@ -50,6 +52,7 @@ internal object Native {
     external fun reset(p: Long, n: Int, angle: Float, speed: Float, ratio: Float, core: Float, seed: Int, spin: Float)
     external fun frame(p: Long, running: Boolean, yaw: Float, pitch: Float, zoom: Float, view: Int, heat: Int): Float
     external fun frameError(p: Long): String?
+    external fun diagnosticReport(p: Long): String
     external fun forecast(p: Long): FloatArray
     external fun contactMph(p: Long): Float
     external fun energyDrift(p: Long): Float
@@ -244,6 +247,20 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
             main.post{result(error)}
         }
     }
+    fun copyReport(result:(String?)->Unit){
+        handler.post{
+            try{
+                if(ptr==0L||stopped)error("Vulkan is not ready")
+                val version=app.packageManager.getPackageInfo(app.packageName,0).versionName ?: "Unknown"
+                val text="App version: $version\n"+Native.diagnosticReport(ptr)
+                main.post{
+                    val clipboard=app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Theia performance", "Device: ${android.os.Build.MODEL}\n"+text))
+                    result(null)
+                }
+            }catch(t:Throwable){main.post{result(t.message ?: "Could not copy report")}}
+        }
+    }
     fun pause(){running=false;replayDirection=0}
 
     fun close(){
@@ -399,6 +416,7 @@ class MainActivity:ComponentActivity(){
                             }
                         },modifier=Modifier.fillMaxWidth()){Text(if(runBusy)"Working…" else if(frame.replay.active)"Save nearest recorded frame" else "Save this run")}
                         TextButton(enabled=!runBusy,onClick={saved=savedFiles();savedDialog=true}){Text("Saved runs (${saved.size})")}
+                        TextButton(enabled=frame.ready&&!runBusy,onClick={sim.copyReport{error->runMessage=error ?: "Performance report copied. Paste it to your reviewer."}}){Text("Copy performance report")}
                         runMessage?.let{Text(it,fontSize=11.sp,color=Muted)}
                         Text("View",color=Muted,fontSize=11.sp)
                         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(5.dp)){

@@ -24,7 +24,7 @@ layout(std430,set=0,binding=10) buffer Hydro { vec4 hydro[]; }; // sound speed, 
 #include "eos.glsl"
 layout(push_constant) uniform Push { uint n;uint groups;uint stage;uint shift;uint level;float theta;float soft;float h; } pc;
 shared vec3 mins[64],maxs[64];
-shared uint bins[16],digits[64];
+shared uint bins[16],digits[64],radixSums[64];
 shared vec4 diagSum[64],diagScale[64];
 const uint sentinel=0xffffffffu;
 uint ordered(float x){uint u=floatBitsToUint(x);return (u&0x80000000u)!=0u?~u:(u^0x80000000u);}
@@ -83,9 +83,15 @@ void main(){
         if(i<pc.n){uint d=(inKey(i).x>>pc.shift)&15u;atomicAdd(bins[d],1u);}
         barrier();if(lane<16u)offsets[lane*pc.groups+g]=bins[lane];
     }else if(pc.stage==5u){
-        // Stable prefix of group counts, digit-major. Serial work is only
-        // 16*ceil(N/64), not one scan per particle.
-        if(i==0u){uint total=0u;for(uint d=0u;d<16u;d++)for(uint k=0u;k<pc.groups;k++){uint at=d*pc.groups+k,c=offsets[at];offsets[at]=total;total+=c;}}
+        // One 64-lane workgroup gives four contiguous chunks to every
+        // radix digit. All chunk sums are read before any offsets are
+        // overwritten; the shared prefix is in exact digit/group order.
+        uint d=lane/4u,chunk=lane&3u,wide=(pc.groups+3u)/4u;
+        uint first=min(pc.groups,chunk*wide),last=min(pc.groups,first+wide);
+        uint total=0u;for(uint k=first;k<last;k++)total+=offsets[d*pc.groups+k];
+        radixSums[lane]=total;barrier();
+        uint before=0u;for(uint k=0u;k<lane;k++)before+=radixSums[k];
+        for(uint k=first;k<last;k++){uint at=d*pc.groups+k,c=offsets[at];offsets[at]=before;before+=c;}
     }else if(pc.stage==6u){
         uvec2 key=uvec2(0);
         if(i<pc.n){key=inKey(i);digits[lane]=(key.x>>pc.shift)&15u;}else digits[lane]=sentinel;
@@ -141,6 +147,7 @@ void main(){
         // the work cap. Never truncate a particle list or silently drop mass.
         if(i==0u){
             if(control.z==0u){
+                stepData.w=max(stepData.w,float(high.w));
                 if(high.w>NEIGHBOR_CAP){stepData.z=max(1e-4,stepData.z*min(.9,pow(192./float(high.w),1./3.)));high.w=0u;}
                 else control.z=1u;
             }
@@ -149,7 +156,7 @@ void main(){
         if(i==0u){
             if(low.w!=0u||status.x!=0u)control.x|=1u;
             if(high.w>NEIGHBOR_CAP)control.x|=2u;
-            control.y=high.w;
+            control.y=high.w;stepData.w=max(stepData.w,float(high.w));
         }
     }else if(pc.stage==15u){
         if(i>=pc.n||control.x!=0u)return;
@@ -230,7 +237,7 @@ void main(){
         if(badVec(p[i].vel.xyz)||!mat.valid||!eosFinite(mat.pressure)||!eosFinite(mat.temperature))atomicOr(status.x,32u);
         else p[i].therm.yz=vec2(mat.pressure,mat.temperature);
     }else if(pc.stage==20u){
-        if(i==0u){stepData.y=0.;stepData.z=pc.h;control=uvec4(0);}
+        if(i==0u){stepData.y=0.;stepData.z=pc.h;stepData.w=0.;control=uvec4(0);}
     }else if(pc.stage==21u){
         if(i<pc.n)saved[i]=p[i];
     }else if(pc.stage==22u){
