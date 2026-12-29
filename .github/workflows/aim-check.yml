@@ -1,0 +1,91 @@
+name: Approach aiming release check
+on:
+  push:
+    branches: [approach-aim]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  material-data:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: table
+        with:
+          path: /tmp/theia-aneos.bin
+          key: aneos-v1-${{ hashFiles('tools/pack_eos.py') }}
+      - if: steps.table.outputs.cache-hit != 'true'
+        run: python3 tools/pack_eos.py --sources /tmp/aneos-source --output /tmp/theia-aneos.bin
+      - run: echo 'dfe59b9c2545123aed903edac7bdd12ec8f7c27de1041276877c871347a72a5a  /tmp/theia-aneos.bin' | sha256sum --check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: theia-material-data
+          path: /tmp/theia-aneos.bin
+          retention-days: 1
+  android:
+    needs: material-data
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1'
+      - uses: actions/download-artifact@v4
+        with:
+          name: theia-material-data
+          path: /tmp
+      - run: |
+          echo 'dfe59b9c2545123aed903edac7bdd12ec8f7c27de1041276877c871347a72a5a  /tmp/theia-aneos.bin' | sha256sum --check
+          mkdir -p app/src/main/assets
+          cp /tmp/theia-aneos.bin app/src/main/assets/aneos.bin
+      - name: Build exact arm64 APK
+        run: gradle --no-daemon :app:assembleRelease
+      - name: Confirm unchanged certified SPIR-V payload and pinned material
+        run: |
+          apk=$(find app/build/outputs/apk/release -name '*unsigned.apk' -print -quit)
+          test -n "$apk"
+          python3 - "$apk" <<'PY'
+          import sys,zipfile,hashlib
+          expected={
+            "particle.frag.spv":"137f86b77c43a3e06aaeb13ae6935b75bc7667de78c1893c43759b5d0dfedcb2",
+            "particle.vert.spv":"1a3ae961577414b126fbaebe52efd9441b77ceacf020ae0e0b40272130019ea7",
+            "preview.frag.spv":"5d6b97dfc41ff8c552da7491dac1c62b817513379d62989a4e22b9491fca74a9",
+            "preview.vert.spv":"43a0a297f2dc0a4a3b096d0373f0fa6e86b2d7aeee6fe361c816765254d1963d",
+            "solver.comp.spv":"391c589d8ea3722137ed472cd93744815253ab0e745e81c9a25336b50eea8283",
+            "spatial.comp.spv":"061c97bf909c0bdd070ad0853a5001e9ab51af528b18b74a8d0a368f6cb7ee5a",
+            "surface.frag.spv":"bac091c6abee7a33ae2cf5850418fbd9297d47a4683bc77b0d5a044c2159e5b3",
+            "surface.vert.spv":"6e2e4625475cdef14fc3900304fd81757aae6448f9508566bcf9d23ff0e16bcc",
+          }
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              for n,h in expected.items():
+                  assert hashlib.sha256(z.read("assets/shaders/"+n)).hexdigest()==h,n
+              assert hashlib.sha256(z.read("assets/aneos.bin")).hexdigest()=="dfe59b9c2545123aed903edac7bdd12ec8f7c27de1041276877c871347a72a5a"
+          print("PASS byte-identical verified 0.11 shaders and material data")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: theia-unsigned-verification
+          path: app/build/outputs/apk/release/*unsigned.apk
+          if-no-files-found: error
+  native-aim:
+    needs: material-data
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: theia-material-data
+          path: /tmp
+      - name: Verify physically identical cached restaging and forecast
+        run: |
+          echo 'dfe59b9c2545123aed903edac7bdd12ec8f7c27de1041276877c871347a72a5a  /tmp/theia-aneos.bin' | sha256sum --check
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/orbit_preview_test.cpp app/src/main/cpp/orbit_preview.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp -o /tmp/orbit-test
+          /tmp/orbit-test /tmp/theia-aneos.bin

@@ -149,7 +149,7 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
                         val fps=if(lastReport==0L)0f else count*1000f/(now-lastReport)
                         count=0;lastReport=now
                         val t=lastTime
-                        val mph=Native.contactMph(ptr);val actual=applied
+                        val mph=Native.contactMph(ptr);val actual=applied;val actualRevision=appliedRevision
                         val energy=Native.energyDrift(ptr);val angular=Native.angularDrift(ptr)
                         val bounds=Native.replayInfo(ptr)
                         replayFirst=bounds[0];replayLast=bounds[1];nativeReplay=bounds[4]>0f
@@ -157,7 +157,7 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
                         val forecast=if(t==0f&&!nativeReplay)Native.forecast(ptr) else floatArrayOf(Float.NaN,Float.NaN)
                         val clumps=Native.clumpReport(ptr)
                         val labels=if(clumpLabels){val raw=Native.clumpMarkers(ptr);(0 until raw.size/4).map { i->ClumpMarker(raw[4*i],raw[4*i+1],raw[4*i+2].toInt(),raw[4*i+3].toInt()) }}else emptyList()
-                        main.post{status(FrameStatus(t,fps,true,refusal,mph,actual,energy,angular,history,forecast[0],forecast[1],clumps,labels))}
+                        main.post{if(requestedPreview.get()==actualRevision)status(FrameStatus(t,fps,true,refusal,mph,actual,energy,angular,history,forecast[0],forecast[1],clumps,labels))}
                     }
                 }
                 handler.postDelayed(this,if(foreground) 8L else 250L)
@@ -183,13 +183,13 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
         }
         complete.await(2,TimeUnit.SECONDS)
     }
-    fun preview(p:ImpactSetup){
+    fun preview(p:ImpactSetup, liveAim:Boolean=false){
         setup=p; running=false;replayDirection=0;pendingSeek.set(null)
         val revision=requestedPreview.incrementAndGet()
         handler.removeCallbacksAndMessages(previewToken)
         handler.postAtTime({
-            if(ptr!=0L&&!stopped&&requestedPreview.get()==revision)try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);applied=p;appliedRevision=revision;nativeReplay=false;replayProblem=null;failure=null;lastTime=0f;handler.removeCallbacks(loop);if(attached)handler.post(loop);val mph=Native.contactMph(ptr);val forecast=Native.forecast(ptr);main.post{status(FrameStatus(0f,0f,attached,null,mph,p,forecastMinutes=forecast[0],forecastMiles=forecast[1]))}}catch(t:Throwable){reportFailure(t)}
-        },previewToken,android.os.SystemClock.uptimeMillis()+100)
+            if(ptr!=0L&&!stopped&&requestedPreview.get()==revision)try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);applied=p;appliedRevision=revision;nativeReplay=false;replayProblem=null;failure=null;lastTime=0f;handler.removeCallbacks(loop);if(attached)handler.post(loop);val mph=Native.contactMph(ptr);val forecast=Native.forecast(ptr);main.post{if(requestedPreview.get()==revision)status(FrameStatus(0f,0f,attached,null,mph,p,forecastMinutes=forecast[0],forecastMiles=forecast[1]))}}catch(t:Throwable){if(requestedPreview.get()==revision)reportFailure(t)}
+        },previewToken,android.os.SystemClock.uptimeMillis()+(if(liveAim)0L else 100L))
     }
     private val previewToken=Any()
     fun start(){
@@ -276,6 +276,14 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
 }
 private class VulkanView(context:Context, val sim:Simulation):SurfaceView(context), SurfaceHolder.Callback {
     private var lastX=0f;private var lastY=0f
+    var aimEnabled=false
+    var aimAngle=45f
+    var onAim:((Float)->Unit)?=null
+    var onAimEnd:(()->Unit)?=null
+    private var aimGesture=false
+    private var aimStartY=0f
+    private var aimStartAngle=0f
+    private var lastAimAngle=0f
     private val scale=ScaleGestureDetector(context,object:ScaleGestureDetector.SimpleOnScaleGestureListener(){
         override fun onScale(detector:ScaleGestureDetector):Boolean{
             sim.zoom=(sim.zoom/detector.scaleFactor).coerceIn(1.8f,35f);return true
@@ -287,11 +295,25 @@ private class VulkanView(context:Context, val sim:Simulation):SurfaceView(contex
     override fun surfaceDestroyed(holder:SurfaceHolder){sim.detach()}
     override fun onTouchEvent(event:MotionEvent):Boolean{
         scale.onTouchEvent(event)
-        if(event.actionMasked==MotionEvent.ACTION_DOWN){lastX=event.x;lastY=event.y;return true}
+        if(event.actionMasked==MotionEvent.ACTION_DOWN){
+            lastX=event.x;lastY=event.y;aimGesture=aimEnabled
+            if(aimGesture){aimStartY=event.y;aimStartAngle=aimAngle;lastAimAngle=aimAngle}
+            return true
+        }
+        if(event.actionMasked==MotionEvent.ACTION_POINTER_DOWN&&aimGesture){aimGesture=false;onAimEnd?.invoke()}
         if(event.actionMasked==MotionEvent.ACTION_MOVE){
-            if(!scale.isInProgress&&event.pointerCount==1){sim.yaw+=(event.x-lastX)*.006f;sim.pitch=(sim.pitch+(event.y-lastY)*.006f).coerceIn(-1.45f,1.45f)}
+            if(!scale.isInProgress&&event.pointerCount==1){
+                if(aimGesture&&aimEnabled){
+                    // Upward drag increases the requested angle. This changes
+                    // the same actual launch settings as the slider, not a
+                    // picture-only offset. A full-height drag spans 85°.
+                    val angle=(aimStartAngle+(aimStartY-event.y)*85f/height.coerceAtLeast(1)).coerceIn(0f,85f)
+                    if(kotlin.math.abs(angle-lastAimAngle)>=.25f){lastAimAngle=angle;onAim?.invoke(angle)}
+                }else if(!aimEnabled){sim.yaw+=(event.x-lastX)*.006f;sim.pitch=(sim.pitch+(event.y-lastY)*.006f).coerceIn(-1.45f,1.45f)}
+            }
             lastX=event.x;lastY=event.y
         }
+        if((event.actionMasked==MotionEvent.ACTION_UP||event.actionMasked==MotionEvent.ACTION_CANCEL)&&aimGesture){aimGesture=false;onAimEnd?.invoke()}
         return true
     }
 }
@@ -316,6 +338,7 @@ class MainActivity:ComponentActivity(){
             MaterialTheme(colorScheme=darkColorScheme(primary=Accent,background=Background,surface=Field,onBackground=Ink,onSurface=Ink)){
                 var setup by remember{mutableStateOf(initial)}
                 var showControls by remember{mutableStateOf(true)}
+                var aimOn by remember{mutableStateOf(false)}
                 var showClumps by remember{mutableStateOf(false)}
                 var labelsOn by remember{mutableStateOf(false)}
                 var view by remember{mutableIntStateOf(16)}
@@ -341,7 +364,7 @@ class MainActivity:ComponentActivity(){
                                 TextButton(enabled=!runBusy&&frame.ready,onClick={
                                     runBusy=true;playing=false;sim.openRun(file){loaded,error->
                                         runBusy=false
-                                        if(loaded!=null){setup=loaded;view=sim.view;dirty=true;savedDialog=false;runMessage="Saved run opened"}
+                                        if(loaded!=null){aimOn=false;setup=loaded;view=sim.view;dirty=true;savedDialog=false;runMessage="Saved run opened"}
                                         else runMessage=error
                                     }
                                 }){Text("Open")}
@@ -356,11 +379,24 @@ class MainActivity:ComponentActivity(){
                     confirmButton={TextButton(onClick={runMessage=if(file.delete())"Saved run deleted" else "Could not delete saved run";saved=savedFiles();deleteFile=null}){Text("Delete")}},
                     dismissButton={TextButton(onClick={deleteFile=null}){Text("Keep")}})}
 
-                fun change(p:ImpactSetup){setup=p;dirty=false;sim.preview(p);playing=false;frame=frame.copy(ready=false)
-                    pref.edit().putInt("count",p.count).putFloat("angle",p.angle).putFloat("speed",p.speed).putFloat("ratio",p.ratio).putFloat("core",p.core).putInt("seed",p.seed).putFloat("spin",p.spin).apply()}
+                fun persistSetup(p:ImpactSetup){pref.edit().putInt("count",p.count).putFloat("angle",p.angle).putFloat("speed",p.speed).putFloat("ratio",p.ratio).putFloat("core",p.core).putInt("seed",p.seed).putFloat("spin",p.spin).apply()}
+                fun change(p:ImpactSetup, liveAim:Boolean=false){
+                    setup=p;dirty=false;sim.preview(p,liveAim);playing=false;frame=frame.copy(ready=false)
+                    if(!liveAim)persistSetup(p)
+                }
+                val aimingAvailable=!playing&&frame.time==0f&&!dirty&&!runBusy&&!frame.replay.active
+                fun toggleRun(){
+                    if(frame.replay.active){sim.returnLive{error->runMessage=error;playing=false}}
+                    else if(playing){sim.pause();playing=false}
+                    else{aimOn=false;sim.start();playing=true;dirty=true;showControls=false}
+                }
                 val picture:@Composable (Modifier)->Unit={mod->
                     Box(mod.background(Background)){
-                        AndroidView(factory={VulkanView(it,sim)},modifier=Modifier.fillMaxSize())
+                        AndroidView(factory={VulkanView(it,sim)},modifier=Modifier.fillMaxSize(),update={v->
+                            v.aimEnabled=aimOn&&aimingAvailable;v.aimAngle=setup.angle
+                            v.onAim={angle->if(aimOn&&aimingAvailable)change(setup.copy(angle=angle),liveAim=true)}
+                            v.onAimEnd={persistSetup(setup)}
+                        })
                         if(labelsOn&&frame.ready&&frame.applied==setup)BoxWithConstraints(Modifier.fillMaxSize()){
                             val drawn=mutableListOf<ClumpMarker>()
                             for(marker in frame.markers){
@@ -382,8 +418,17 @@ class MainActivity:ComponentActivity(){
                                 Text("Impact offset: %,.0f mi".format(frame.forecastMiles),fontSize=11.sp,color=Color(0xFFE8AE62))
                             }
                         }
-                        Text("Drag to orbit  ·  Pinch to zoom",Modifier.align(Alignment.BottomStart).padding(14.dp),fontSize=11.sp,color=Muted)
-                        TextButton(onClick={showControls=!showControls},modifier=Modifier.align(Alignment.TopEnd).padding(8.dp)){Text(if(showControls)"Hide controls" else "Controls",color=Ink)}
+                        Text(if(aimOn&&aimingAvailable)"Drag up/down to aim  ·  Pinch to zoom" else "Drag to orbit  ·  Pinch to zoom",Modifier.align(Alignment.BottomStart).padding(start=14.dp,bottom=14.dp,end=if(showControls)14.dp else 112.dp),fontSize=11.sp,color=Muted)
+                        Column(Modifier.align(Alignment.TopEnd).padding(8.dp),horizontalAlignment=Alignment.End){
+                            TextButton(onClick={showControls=!showControls}){Text(if(showControls)"Hide controls" else "Controls",color=Ink)}
+                            if(aimingAvailable)TextButton(onClick={
+                                aimOn=!aimOn
+                                if(aimOn){sim.yaw=0f;sim.pitch=0f}
+                            }){Text(if(aimOn)"Orbit mode" else "Aim mode",color=if(aimOn)Accent else Ink)}
+                        }
+                        if(!showControls)FilledTonalButton(enabled=frame.ready&&!runBusy,onClick={toggleRun()},modifier=Modifier.align(Alignment.BottomEnd).padding(12.dp)){
+                            Text(if(frame.replay.active)"Live" else if(playing)"Pause" else if(frame.time>0)"Resume" else "Start")
+                        }
                     }
                 }
                 val controls:@Composable (Modifier)->Unit={mod->
@@ -392,13 +437,10 @@ class MainActivity:ComponentActivity(){
                             Text("IMPACT INSTRUMENT",fontSize=11.sp,letterSpacing=2.sp,color=Muted)
                             Text("$installedVersion · ANEOS tree solver",fontSize=10.sp,color=Muted)
                         }
-                        Button(enabled=frame.ready&&!runBusy,onClick={
-                            if(frame.replay.active){sim.returnLive{error->runMessage=error;playing=false}}
-                            else if(playing){sim.pause();playing=false}else{sim.start();playing=true;dirty=true}
-                        },modifier=Modifier.fillMaxWidth().height(50.dp),colors=ButtonDefaults.buttonColors(containerColor=Accent,contentColor=Background)){
+                        Button(enabled=frame.ready&&!runBusy,onClick={toggleRun()},modifier=Modifier.fillMaxWidth().height(50.dp),colors=ButtonDefaults.buttonColors(containerColor=Accent,contentColor=Background)){
                             Text(if(frame.replay.active)"RETURN TO LIVE" else if(playing)"PAUSE" else if(frame.time>0)"RESUME" else "START",fontSize=18.sp,fontWeight=FontWeight.Bold)
                         }
-                        if((frame.time>0||dirty)&&!frame.replay.active)OutlinedButton(enabled=!runBusy,onClick={change(setup)},modifier=Modifier.fillMaxWidth()){Text("New crash")}
+                        if((frame.time>0||dirty)&&!frame.replay.active)OutlinedButton(enabled=!runBusy,onClick={aimOn=false;change(setup)},modifier=Modifier.fillMaxWidth()){Text("New crash")}
                         if(frame.time>0f&&!frame.replay.active){
                             val e=if(frame.energyDrift.isFinite())"%+.4f%%".format(frame.energyDrift) else "—"
                             val a=if(frame.angularDrift.isFinite())"%.4f%%".format(frame.angularDrift) else "—"

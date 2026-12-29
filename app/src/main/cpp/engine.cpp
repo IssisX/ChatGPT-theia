@@ -101,7 +101,7 @@ public:
     float time=0,h=.16f,contactMph=0;
     float energyDrift=NAN,angularDrift=NAN;
     float escapedEnergy=0,lastRadiated=0,lastCoolingLimited=0;
-    bool depthReady=false, running=false, swapDirty=false;
+    bool depthReady=false, running=false, swapDirty=false, pristineApproach=false;
     std::string error;
     impact::ReplayRing replay{96u*1024u*1024u,512,true};
     bool replaying=false,replayPairDistinct=false;
@@ -373,12 +373,32 @@ public:
         check(vkDeviceWaitIdle(device),"wait reset");
         loadEos();
         ensureProfiles(p);
-        auto initial=impact::profileScene(p,*eos,earthProfile,theiaProfile);
-        auto forecast=impact::predictApproach(initial.particles,initial.earthRadius,initial.theiaRadius);
+        double contactSpeed=0;
         impact::SpatialState zero{};
-        installParticles(initial.particles,zero);setPreview(forecast);
-        params=p;running=false;time=0;energyDrift=angularDrift=NAN;frameSerial=0;error.clear();resetMeasurement();
-        contactMph=float(initial.contactSpeed*std::sqrt(impact::energyUnit)*2.236936292);
+        // The mapped particles are usable only if this is a known freshly
+        // staged, never-stepped scene with the exact same body composition.
+        // Angle/speed/spin change COM motion, not the lattice or thermal data.
+        const bool reuse=particles.map&&spatialBuffers[5].map&&
+            impact::canRestagePristine(pristineApproach,time,replaying,params,p);
+        if(reuse){
+            auto scene=std::span<impact::Particle>(static_cast<impact::Particle*>(particles.map),p.count);
+            const auto approach=impact::approachStaging(p,earthProfile.radius,theiaProfile.radius);
+            const auto previous=impact::approachStaging(params,earthProfile.radius,theiaProfile.radius);
+            impact::restagePristine(scene,p,approach);
+            try{setPreview(impact::predictApproach(scene,earthProfile.radius,theiaProfile.radius));}
+            catch(...){impact::restagePristine(scene,params,previous);throw;}
+            // No new buffers, no redundant self-copy, and no stale solver clock.
+            std::memcpy(spatialBuffers[5].map,&zero,sizeof(zero));
+            bindPicture(particles,particles,scene.size());releaseReplayPicture();
+            contactSpeed=approach.contactSpeed;
+        }else{
+            auto initial=impact::profileScene(p,*eos,earthProfile,theiaProfile);
+            auto forecast=impact::predictApproach(initial.particles,initial.earthRadius,initial.theiaRadius);
+            installParticles(initial.particles,zero);setPreview(forecast);
+            contactSpeed=initial.contactSpeed;
+        }
+        params=p;running=false;time=0;pristineApproach=true;energyDrift=angularDrift=NAN;frameSerial=0;error.clear();resetMeasurement();
+        contactMph=float(contactSpeed*std::sqrt(impact::energyUnit)*2.236936292);
         h=std::cbrt(4.19f/float(params.count))*1.3f;
         replay.reset();lastCapture=-1;
     }
@@ -431,7 +451,7 @@ public:
         impact::ApproachForecast forecast;
         if(info.time==0.f){ensureProfiles(info.params);forecast=impact::predictApproach(saved.particles,earthProfile.radius,theiaProfile.radius);}
         installParticles(saved.particles,state);setPreview(forecast);
-        params=info.params;h=info.h;time=info.time;contactMph=info.contactMph;running=false;frameSerial=0;error.clear();resetMeasurement();
+        pristineApproach=false;params=info.params;h=info.h;time=info.time;contactMph=info.contactMph;running=false;frameSerial=0;error.clear();resetMeasurement();
         readDiagnostics(state);return info;
     }
     impact::SnapshotInfo openRun(const std::filesystem::path& path){
@@ -642,6 +662,7 @@ public:
         bool updatedSpatial=false;
         ++frameSerial;
         if(active&&!replaying&&thermal<4){
+            pristineApproach=false;
             // One adaptive step per render, dropping cadence at serious thermal status.
             if(thermal<3||(frameSerial&1u)==0u){scalableStep();updatedSpatial=true;}
         }

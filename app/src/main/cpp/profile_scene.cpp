@@ -21,16 +21,9 @@ std::vector<Point> lattice(uint32_t n,uint32_t seed){
     });a.resize(n);return a;
 }
 }
-ImpactScene profileScene(Params p,const EosTable& eos,const PlanetProfile& earth,const PlanetProfile& theia){
-    p.count=std::clamp(p.count,256u,250000u);p.core=std::clamp(p.core,0.f,.85f);
+ApproachStaging approachStaging(Params p,double earthRadius,double theiaRadius){
     p.massRatio=std::clamp(p.massRatio,.01f,1.f);p.angle=std::clamp(p.angle,0.f,89.f);p.speed=std::clamp(p.speed,.1f,3.f);
-    if(earth.mass!=1.||std::abs(theia.mass-p.massRatio)>1e-6)throw std::invalid_argument("Profile masses do not match setup");
-    for(const auto* body:{&earth,&theia}){
-        if(body->shells.empty()||std::abs(body->shells.back().outerMass-body->mass)>1e-10)throw std::invalid_argument("Incomplete starting profile");
-        double core=0;for(auto& sh:body->shells)if(sh.material==Material::Iron)core+=sh.outerMass-sh.innerMass;
-        if(std::abs(core/body->mass-p.core)>1e-6)throw std::invalid_argument("Profile core fraction does not match setup");
-    }
-    double mass=1.+p.massRatio,contact=earth.radius+theia.radius;
+    double mass=1.+p.massRatio,contact=earthRadius+theiaRadius;
     double speed=p.speed*std::sqrt(2*mass/contact),ang=p.angle*std::numbers::pi/180.;
     double L=contact*speed*std::sin(ang);
     auto rad2=[&](double r){return speed*speed-2*mass*(1/contact-1/r)-(L/r)*(L/r);};
@@ -43,7 +36,31 @@ ImpactScene profileScene(Params p,const EosTable& eos,const PlanetProfile& earth
         separation=contact+.95*(lo-contact);
     }
     double vR=-std::sqrt(std::max(0.,rad2(separation))),vT=L/separation;
-    ImpactScene result{{},earth.radius,theia.radius,separation,speed,std::hypot(vR,vT)};
+    return {separation,speed,vR,vT};
+}
+void restagePristine(std::span<Particle> particles,Params p,const ApproachStaging& approach) noexcept{
+    const double ratio=std::clamp(p.massRatio,.01f,1.f),mass=1.+ratio;
+    const double centers[2]={-approach.separation*ratio/mass,approach.separation/mass};
+    const double factor[2]={-ratio/mass,1./mass};
+    for(auto& x:particles){
+        const size_t body=x.home.w>.5f?1:0;
+        x.pos.x=x.home.x+float(centers[body]);x.pos.y=x.home.y;x.pos.z=x.home.z;
+        x.vel.x=float(factor[body]*approach.radialSpeed-p.spin*x.home.y);
+        x.vel.y=float(factor[body]*approach.tangentialSpeed+p.spin*x.home.x);x.vel.z=0;
+    }
+}
+ImpactScene profileScene(Params p,const EosTable& eos,const PlanetProfile& earth,const PlanetProfile& theia){
+    p.count=std::clamp(p.count,256u,250000u);p.core=std::clamp(p.core,0.f,.85f);
+    p.massRatio=std::clamp(p.massRatio,.01f,1.f);p.angle=std::clamp(p.angle,0.f,89.f);p.speed=std::clamp(p.speed,.1f,3.f);
+    if(earth.mass!=1.||std::abs(theia.mass-p.massRatio)>1e-6)throw std::invalid_argument("Profile masses do not match setup");
+    for(const auto* body:{&earth,&theia}){
+        if(body->shells.empty()||std::abs(body->shells.back().outerMass-body->mass)>1e-10)throw std::invalid_argument("Incomplete starting profile");
+        double core=0;for(auto& sh:body->shells)if(sh.material==Material::Iron)core+=sh.outerMass-sh.innerMass;
+        if(std::abs(core/body->mass-p.core)>1e-6)throw std::invalid_argument("Profile core fraction does not match setup");
+    }
+    const double mass=1.+p.massRatio;
+    const auto approach=approachStaging(p,earth.radius,theia.radius);
+    ImpactScene result{{},earth.radius,theia.radius,approach.separation,approach.contactSpeed,std::hypot(approach.radialSpeed,approach.tangentialSpeed)};
     result.particles.reserve(p.count);
     uint32_t n1=std::clamp(uint32_t(std::lround(p.count/mass)),2u,p.count-2);
     for(uint32_t body=0;body<2;body++){
@@ -74,15 +91,12 @@ ImpactScene profileScene(Params p,const EosTable& eos,const PlanetProfile& earth
             x.home=local;result.particles.push_back(x);
             cx+=local.x*particleMass;cy+=local.y*particleMass;cz+=local.z*particleMass;bodyMass+=particleMass;
         }
-        double center=body?separation/mass:-separation*p.massRatio/mass;
-        double factor=body?1./mass:-p.massRatio/mass;
         for(size_t i=start;i<result.particles.size();i++){
             auto& x=result.particles[i];
             x.home.x-=float(cx/bodyMass);x.home.y-=float(cy/bodyMass);x.home.z-=float(cz/bodyMass);
-            x.pos.x=x.home.x+float(center);x.pos.y=x.home.y;x.pos.z=x.home.z;
-            x.vel.x=float(factor*vR-p.spin*x.home.y);x.vel.y=float(factor*vT+p.spin*x.home.x);
         }
     }
+    restagePristine(result.particles,p,approach);
     return result;
 }
 }

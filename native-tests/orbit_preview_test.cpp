@@ -3,6 +3,8 @@
 #include <iostream>
 #include <fstream>
 #include <cassert>
+#include <cstring>
+#include <chrono>
 using namespace impact;
 int main(int argc,char** argv){
     assert(argc==2);std::ifstream f(argv[1],std::ios::binary|std::ios::ate);assert(f);
@@ -22,6 +24,30 @@ int main(int argc,char** argv){
             assert(std::abs(forecast.parameter-(scene.earthRadius+scene.theiaRadius)*std::sin(angle*3.141592653589793/180.))<.003);
             assert(forecast.segments.size()<200);
         }
+    }
+    // Moving a pristine cached body must produce the same physical state
+    // and forecast as regenerating its entire hydrostatic particle lattice.
+    for(uint32_t count:{2048u,250000u}){
+        Params base;p=base;p.count=count;p.seed=17;p.massRatio=.12f;
+        auto earth=hydrostaticPlanet(eos,1.,p.core),theia=hydrostaticPlanet(eos,p.massRatio,p.core);
+        auto old=profileScene(p,eos,earth,theia);auto next=p;next.angle=72;next.speed=.82f;next.spin=.35f;
+        assert(canRestagePristine(true,0,false,p,next));
+        assert(!canRestagePristine(false,0,false,p,next)&&!canRestagePristine(true,.002f,false,p,next)&&!canRestagePristine(true,0,true,p,next));
+        auto different=next;different.seed++;assert(!canRestagePristine(true,0,false,p,different));
+        different=next;different.count/=2;assert(!canRestagePristine(true,0,false,p,different));
+        different=next;different.massRatio=.5f;assert(!canRestagePristine(true,0,false,p,different));
+        different=next;different.core=.2f;assert(!canRestagePristine(true,0,false,p,different));
+        auto start=std::chrono::steady_clock::now();
+        auto fresh=profileScene(next,eos,earth,theia);
+        auto slow=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        start=std::chrono::steady_clock::now();
+        restagePristine(old.particles,next,approachStaging(next,earth.radius,theia.radius));
+        auto fast=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        assert(old.particles.size()==fresh.particles.size());
+        assert(std::memcmp(old.particles.data(),fresh.particles.data(),fresh.particles.size()*sizeof(Particle))==0);
+        auto a=predictApproach(old.particles,earth.radius,theia.radius),b=predictApproach(fresh.particles,earth.radius,theia.radius);
+        assert(a.hits==b.hits&&a.time==b.time&&a.speed==b.speed&&a.parameter==b.parameter&&a.segments.size()==b.segments.size());
+        std::cout<<"RESTAGE "<<count<<" particles: fresh "<<slow<<" ms, cached "<<fast<<" ms; exact particles and forecast"<<std::endl;
     }
     std::cout<<"PASS analytic approach agrees with actual staged masses, speeds, angles and radii\n";
 }
