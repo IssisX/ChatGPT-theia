@@ -37,3 +37,6 @@ A bounded compressed ring captures actual complete GPU states; interpolation is 
 
 ## 0.6.0 surface rendering
 A separate high-dynamic-range material buffer and sphere-corrected depth come from the same particles, then a screen-space normal is estimated across a bounded local footprint. No background pixels become matter. Density controls the visible sample size; the Surface and Bare particles views show the same simulation. This is a screen-space surface approximation, not a mesh, physical relief, atmosphere, vapor, or a separate physics model. Actual software Vulkan picture tests on a deterministic 10,000-particle ANEOS setup passed after refining depth normals and framing; the Fold remains untested.
+
+## Approach candidate
+The guide integrates the inverse-square two-body forecast from the actual mass-weighted particle centers and velocities, using continuum profile radii to mark contact. It displays the two dashed center trajectories and the perpendicular contact offset when paused at zero. This is an explicit point-mass forecast rather than a prediction of deformation or moon formation. The host checked 27 ANEOS starts across 3 mass ratios, 3 angles and 3 speeds.

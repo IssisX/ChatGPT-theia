@@ -15,6 +15,7 @@
 #include "planet_profile.h"
 #include "run_snapshot.h"
 #include "replay_ring.h"
+#include "orbit_preview.h"
 #include <memory>
 #include <optional>
 
@@ -54,7 +55,15 @@ public:
     VkDescriptorPool setPool=VK_NULL_HANDLE;
     VkDescriptorSet set=VK_NULL_HANDLE;
     VkPipelineLayout layout=VK_NULL_HANDLE;
-    VkPipeline graphics=VK_NULL_HANDLE, surfaceParticles=VK_NULL_HANDLE, surfaceComposite=VK_NULL_HANDLE;
+    VkPipeline graphics=VK_NULL_HANDLE, surfaceParticles=VK_NULL_HANDLE, surfaceComposite=VK_NULL_HANDLE, previewPipe=VK_NULL_HANDLE;
+    Buffer previewLines{};
+    VkDescriptorSetLayout previewLayout=VK_NULL_HANDLE;
+    VkDescriptorPool previewPool=VK_NULL_HANDLE;
+    VkDescriptorSet previewSet=VK_NULL_HANDLE;
+    VkPipelineLayout previewPL=VK_NULL_HANDLE;
+    static constexpr uint32_t previewCapacity=256;
+    uint32_t previewCount=0;
+    float forecastMinutes=NAN,forecastMiles=NAN;
     VkImage surfaceColor=VK_NULL_HANDLE;
     VkDeviceMemory surfaceMemory=VK_NULL_HANDLE;
     VkImageView surfaceView=VK_NULL_HANDLE;
@@ -170,7 +179,23 @@ public:
         check(vkAllocateDescriptorSets(device,&sa,&set),"descriptor set");
         VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_VERTEX_BIT,0,32};VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pl.setLayoutCount=1;pl.pSetLayouts=&setLayout;pl.pushConstantRangeCount=1;pl.pPushConstantRanges=&push;
         check(vkCreatePipelineLayout(device,&pl,nullptr,&layout),"pipeline layout");
+        createPreviewGpu();
         reset(params);
+    }
+    void createPreviewGpu(){
+        previewLines=makeBuffer(previewCapacity*sizeof(impact::PreviewSegment),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,true);
+        VkDescriptorSetLayoutBinding b{0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr};
+        VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};sl.bindingCount=1;sl.pBindings=&b;check(vkCreateDescriptorSetLayout(device,&sl,nullptr,&previewLayout),"preview layout");
+        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1};VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pi.maxSets=1;pi.poolSizeCount=1;pi.pPoolSizes=&size;check(vkCreateDescriptorPool(device,&pi,nullptr,&previewPool),"preview pool");
+        VkDescriptorSetAllocateInfo a{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};a.descriptorPool=previewPool;a.descriptorSetCount=1;a.pSetLayouts=&previewLayout;check(vkAllocateDescriptorSets(device,&a,&previewSet),"preview set");
+        VkDescriptorBufferInfo info{previewLines.b,0,previewCapacity*sizeof(impact::PreviewSegment)};VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};w.dstSet=previewSet;w.dstBinding=0;w.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w.descriptorCount=1;w.pBufferInfo=&info;vkUpdateDescriptorSets(device,1,&w,0,nullptr);
+        VkPushConstantRange pc{VK_SHADER_STAGE_VERTEX_BIT,0,32};VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pl.setLayoutCount=1;pl.pSetLayouts=&previewLayout;pl.pushConstantRangeCount=1;pl.pPushConstantRanges=&pc;check(vkCreatePipelineLayout(device,&pl,nullptr,&previewPL),"preview pipeline layout");
+    }
+    void setPreview(const impact::ApproachForecast& q){
+        previewCount=q.segments.size()<=previewCapacity?uint32_t(q.segments.size()):0;
+        if(previewCount)std::memcpy(previewLines.map,q.segments.data(),previewCount*sizeof(impact::PreviewSegment));
+        forecastMinutes=q.hits?float(q.time*805./60.):NAN;
+        forecastMiles=q.hits?float(q.parameter*3958.8):NAN;
     }
     void releaseSpatialBuffers(){for(auto& b:spatialBuffers)if(b.b)destroyBuffer(b);}
     void loadEos(){
@@ -262,20 +287,23 @@ public:
         releaseSpatialBuffers();destroyBuffer(particles);destroyBuffer(forces);
         particles=nextParticles;forces=nextForces;spatialBuffers=nextSpatial;releaseReplayPicture();
     }
+    void ensureProfiles(impact::Params p){
+        if(profileRatio!=p.massRatio||profileCore!=p.core){
+            auto earth=impact::hydrostaticPlanet(*eos,1.,p.core);
+            auto theia=impact::hydrostaticPlanet(*eos,p.massRatio,p.core);
+            earthProfile=std::move(earth);theiaProfile=std::move(theia);profileRatio=p.massRatio;profileCore=p.core;
+        }
+    }
     void reset(impact::Params p){
         if(!device){params=p;return;}
         p.count=std::clamp(p.count,256u,250000u);
         check(vkDeviceWaitIdle(device),"wait reset");
         loadEos();
-        if(profileRatio!=p.massRatio||profileCore!=p.core){
-            auto earth=impact::hydrostaticPlanet(*eos,1.,p.core);
-            auto theia=impact::hydrostaticPlanet(*eos,p.massRatio,p.core);
-            earthProfile=std::move(earth);theiaProfile=std::move(theia);
-            profileRatio=p.massRatio;profileCore=p.core;
-        }
+        ensureProfiles(p);
         auto initial=impact::profileScene(p,*eos,earthProfile,theiaProfile);
+        auto forecast=impact::predictApproach(initial.particles,initial.earthRadius,initial.theiaRadius);
         impact::SpatialState zero{};
-        installParticles(initial.particles,zero);
+        installParticles(initial.particles,zero);setPreview(forecast);
         params=p;running=false;time=0;energyDrift=angularDrift=NAN;frameSerial=0;error.clear();
         contactMph=float(initial.contactSpeed*std::sqrt(impact::energyUnit)*2.236936292);
         h=std::cbrt(4.19f/float(params.count))*1.3f;
@@ -325,7 +353,9 @@ public:
         loadEos();
         impact::SpatialState state{};state.stepData[0]=info.time;
         std::copy_n(info.baseline,4,state.baseline);std::copy_n(info.diagnostics,4,state.diagnostics);std::copy_n(info.diagnosticMeta,4,state.diagnosticMeta);
-        installParticles(saved.particles,state);
+        impact::ApproachForecast forecast;
+        if(info.time==0.f){ensureProfiles(info.params);forecast=impact::predictApproach(saved.particles,earthProfile.radius,theiaProfile.radius);}
+        installParticles(saved.particles,state);setPreview(forecast);
         params=info.params;h=info.h;time=info.time;contactMph=info.contactMph;running=false;frameSerial=0;error.clear();
         readDiagnostics(state);return info;
     }
@@ -383,8 +413,8 @@ public:
     }
     void destroySwap(){
         if(!device)return;vkDeviceWaitIdle(device);
-        for(auto pipeline:{graphics,surfaceParticles,surfaceComposite})if(pipeline)vkDestroyPipeline(device,pipeline,nullptr);
-        graphics=surfaceParticles=surfaceComposite=VK_NULL_HANDLE;
+        for(auto pipeline:{graphics,surfaceParticles,surfaceComposite,previewPipe})if(pipeline)vkDestroyPipeline(device,pipeline,nullptr);
+        graphics=surfaceParticles=surfaceComposite=previewPipe=VK_NULL_HANDLE;
         if(surfacePL)vkDestroyPipelineLayout(device,surfacePL,nullptr);surfacePL=VK_NULL_HANDLE;
         if(surfacePool)vkDestroyDescriptorPool(device,surfacePool,nullptr);surfacePool=VK_NULL_HANDLE;surfaceSet=VK_NULL_HANDLE;
         if(surfaceLayout)vkDestroyDescriptorSetLayout(device,surfaceLayout,nullptr);surfaceLayout=VK_NULL_HANDLE;
@@ -426,13 +456,13 @@ public:
         check(vkCreateImage(device,&di,nullptr,&depth),"depth image");VkMemoryRequirements mr;vkGetImageMemoryRequirements(device,depth,&mr);VkMemoryAllocateInfo mi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};mi.allocationSize=mr.size;mi.memoryTypeIndex=memoryType(mr.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         check(vkAllocateMemory(device,&mi,nullptr,&depthMem),"depth memory");check(vkBindImageMemory(device,depth,depthMem,0),"bind depth");
         VkImageViewCreateInfo dv{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};dv.image=depth;dv.viewType=VK_IMAGE_VIEW_TYPE_2D;dv.format=VK_FORMAT_D32_SFLOAT;dv.subresourceRange={VK_IMAGE_ASPECT_DEPTH_BIT,0,1,0,1};check(vkCreateImageView(device,&dv,nullptr,&depthView),"depth image view");
-        graphics=createGraphics(format,layout,false);
+        graphics=createGraphics(format,layout,false);previewPipe=createGraphics(format,previewPL,true,true);
         if(smooth)createSurfacePass();
         else __android_log_print(ANDROID_LOG_WARN,"Theia","Surface rendering unavailable: required sampled format unsupported");
         swapDirty=false;
     }
-    VkPipeline createGraphics(VkFormat target,VkPipelineLayout pipelineLayout,bool composite){
-        VkShaderModule vs=shader(composite?"surface.vert":"particle.vert"),fs=shader(composite?"surface.frag":"particle.frag");
+    VkPipeline createGraphics(VkFormat target,VkPipelineLayout pipelineLayout,bool composite,bool overlay=false){
+        VkShaderModule vs=shader(overlay?"preview.vert":composite?"surface.vert":"particle.vert"),fs=shader(overlay?"preview.frag":composite?"surface.frag":"particle.frag");
         VkPipelineShaderStageCreateInfo stages[2]={{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_VERTEX_BIT,vs,"main",nullptr},{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_FRAGMENT_BIT,fs,"main",nullptr}};
         VkPipelineVertexInputStateCreateInfo vert{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};ia.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -476,6 +506,10 @@ public:
     void shutdown(){
         detach();if(device){
             releaseSpatialBuffers();releaseReplayPicture();eos.reset();destroyBuffer(materialBuffer);destroyBuffer(particles);destroyBuffer(forces);
+            if(previewPL)vkDestroyPipelineLayout(device,previewPL,nullptr);
+            if(previewPool)vkDestroyDescriptorPool(device,previewPool,nullptr);
+            if(previewLayout)vkDestroyDescriptorSetLayout(device,previewLayout,nullptr);
+            destroyBuffer(previewLines);
             if(spatial)vkDestroyPipeline(device,spatial,nullptr);
             if(spatialPL)vkDestroyPipelineLayout(device,spatialPL,nullptr);
             if(spatialPool)vkDestroyDescriptorPool(device,spatialPool,nullptr);
@@ -553,6 +587,13 @@ public:
             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,surfaceComposite);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,surfacePL,0,1,&surfaceSet,0,nullptr);
             vkCmdPushConstants(cmd,surfacePL,VK_SHADER_STAGE_FRAGMENT_BIT,0,32,&dp);vkCmdDraw(cmd,3,1,0,0);cmdEndRendering(cmd);
         }
+        if(!active&&!replaying&&time==0.f&&previewCount){
+            imageBarrier(images[i],VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,C,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,C,VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            color.imageView=views[i];color.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;ri.pDepthAttachment=nullptr;cmdBeginRendering(cmd,&ri);
+            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,previewPipe);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,previewPL,0,1,&previewSet,0,nullptr);
+            DrawPush guide{yaw,pitch,zoom,float(extent.width)/float(extent.height),float(extent.width),float(extent.height),0.f,0.f};
+            vkCmdPushConstants(cmd,previewPL,VK_SHADER_STAGE_VERTEX_BIT,0,32,&guide);vkCmdDraw(cmd,6,previewCount,0,0);cmdEndRendering(cmd);
+        }
         imageBarrier(images[i],VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,VK_PIPELINE_STAGE_2_NONE,0);
         check(vkEndCommandBuffer(cmd),"end frame");
         VkPipelineStageFlags wait=VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.waitSemaphoreCount=1;submit.pWaitSemaphores=&acquired;submit.pWaitDstStageMask=&wait;submit.commandBufferCount=1;submit.pCommandBuffers=&cmd;submit.signalSemaphoreCount=1;submit.pSignalSemaphores=&rendered;
@@ -583,6 +624,9 @@ extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_frame(JNIEnv
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_issisx_theiadot_Native_frameError(JNIEnv* env,jobject,jlong p){auto* e=get(p);auto& error=e->error;return e->replaying||error.empty()?nullptr:env->NewStringUTF(error.c_str());}
 
+extern "C" JNIEXPORT jfloatArray JNICALL Java_com_issisx_theiadot_Native_forecast(JNIEnv* env,jobject,jlong p){
+    auto* e=get(p);const jfloat values[2]={e->forecastMinutes,e->forecastMiles};auto out=env->NewFloatArray(2);if(out)env->SetFloatArrayRegion(out,0,2,values);return out;
+}
 extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_contactMph(JNIEnv*,jobject,jlong p){return get(p)->contactMph;}
 
 extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_energyDrift(JNIEnv*,jobject,jlong p){return get(p)->energyDrift;}

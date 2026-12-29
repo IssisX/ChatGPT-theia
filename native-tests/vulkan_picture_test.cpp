@@ -3,6 +3,7 @@
 #include <vulkan/vulkan.h>
 #include "physics.h"
 #include "planet_profile.h"
+#include "orbit_preview.h"
 #include <cstdint>
 #include <random>
 #include <array>
@@ -28,7 +29,7 @@ static void check(VkResult r){if(r!=VK_SUCCESS)throw std::runtime_error("Vulkan 
 
 struct Buf {VkBuffer buffer{};VkDeviceMemory memory{};void* data{};};
 int main(int argc,char** argv){
-    if(argc!=6) return 2;
+    if(argc!=8) return 2;
     const char* layers[]={"VK_LAYER_KHRONOS_validation"};
     const char* extensions[]={VK_EXT_DEBUG_UTILS_EXTENSION_NAME,VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME};
     VkValidationFeatureEnableEXT enabled[]={VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT};
@@ -67,7 +68,7 @@ int main(int argc,char** argv){
     };
     using namespace impact;
     constexpr uint32_t W=512,H=512,N=10000;
-    auto first=buffer(N*sizeof(Particle)),second=buffer(N*sizeof(Particle)),readback=buffer(W*H*4);
+    auto first=buffer(N*sizeof(Particle)),second=buffer(N*sizeof(Particle)),readback=buffer(W*H*4),guideBuffer=buffer(256*sizeof(PreviewSegment));
     Particle a{},b{};a.pos={-.8f,0,0,1};a.therm={.2f,.1f,2500,0};b=a;b.pos.x=.8f;
     std::memcpy(first.data,&a,sizeof(a));std::memcpy(second.data,&b,sizeof(b));
     VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};imageInfo.imageType=VK_IMAGE_TYPE_2D;imageInfo.format=VK_FORMAT_R8G8B8A8_UNORM;
@@ -112,10 +113,16 @@ int main(int argc,char** argv){
     for(uint32_t i=0;i<2;i++){writes[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;writes[i].dstSet=surfaceSet;writes[i].dstBinding=i;writes[i].descriptorCount=1;writes[i].descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;writes[i].pImageInfo=&infos[i];}
     vkUpdateDescriptorSets(device,2,writes,0,nullptr);
     pc.stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT;li.pSetLayouts=&surfaceLayout;VkPipelineLayout surfacePL{};check(vkCreatePipelineLayout(device,&li,nullptr,&surfacePL));
+    VkDescriptorSetLayoutBinding guideBinding{0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr};
+    sl.bindingCount=1;sl.pBindings=&guideBinding;VkDescriptorSetLayout guideLayout{};check(vkCreateDescriptorSetLayout(device,&sl,nullptr,&guideLayout));
+    VkDescriptorPoolSize guideSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1};pd.pPoolSizes=&guideSize;VkDescriptorPool guidePool{};check(vkCreateDescriptorPool(device,&pd,nullptr,&guidePool));
+    sa.descriptorPool=guidePool;sa.pSetLayouts=&guideLayout;VkDescriptorSet guideSet{};check(vkAllocateDescriptorSets(device,&sa,&guideSet));
+    VkDescriptorBufferInfo guideInfo{guideBuffer.buffer,0,256*sizeof(PreviewSegment)};VkWriteDescriptorSet gw{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};gw.dstSet=guideSet;gw.dstBinding=0;gw.descriptorCount=1;gw.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;gw.pBufferInfo=&guideInfo;vkUpdateDescriptorSets(device,1,&gw,0,nullptr);
+    pc.stageFlags=VK_SHADER_STAGE_VERTEX_BIT;li.pSetLayouts=&guideLayout;VkPipelineLayout guidePL{};check(vkCreatePipelineLayout(device,&li,nullptr,&guidePL));
     auto shader=[&](const char* path){std::ifstream in(path,std::ios::binary|std::ios::ate);assert(in);auto bytes=in.tellg();assert(bytes>0&&bytes%4==0);
         std::vector<uint32_t> data(size_t(bytes)/4);in.seekg(0);in.read(reinterpret_cast<char*>(data.data()),bytes);assert(in);
         VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};sm.codeSize=size_t(bytes);sm.pCode=data.data();VkShaderModule x{};check(vkCreateShaderModule(device,&sm,nullptr,&x));return x;};
-    VkShaderModule vs=shader(argv[1]),fs=shader(argv[2]),sv=shader(argv[3]),sf=shader(argv[4]);
+    VkShaderModule vs=shader(argv[1]),fs=shader(argv[2]),sv=shader(argv[3]),sf=shader(argv[4]),gv=shader(argv[6]),gf=shader(argv[7]);
     VkPipelineShaderStageCreateInfo stages[2]={{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_VERTEX_BIT,vs,"main",nullptr},
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_FRAGMENT_BIT,fs,"main",nullptr}};
     VkPipelineVertexInputStateCreateInfo vert{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -131,6 +138,7 @@ int main(int argc,char** argv){
     VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};gp.pNext=&rendering;gp.stageCount=2;gp.pStages=stages;gp.pVertexInputState=&vert;gp.pInputAssemblyState=&ia;gp.pViewportState=&viewport;gp.pRasterizationState=&raster;gp.pMultisampleState=&ms;gp.pColorBlendState=&blend;gp.pDepthStencilState=&depthState;gp.layout=layout;VkPipeline pipe{};check(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gp,nullptr,&pipe));
     VkFormat mf=VK_FORMAT_R16G16B16A16_SFLOAT;rendering.pColorAttachmentFormats=&mf;VkPipeline particles{};check(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gp,nullptr,&particles));
     rendering.pColorAttachmentFormats=&imageInfo.format;rendering.depthAttachmentFormat=VK_FORMAT_UNDEFINED;depthState.depthTestEnable=depthState.depthWriteEnable=VK_FALSE;stages[0].module=sv;stages[1].module=sf;gp.layout=surfacePL;VkPipeline composite{};check(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gp,nullptr,&composite));
+    stages[0].module=gv;stages[1].module=gf;gp.layout=guidePL;VkPipeline guides{};check(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gp,nullptr,&guides));
     VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};ci.queueFamilyIndex=family;ci.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;VkCommandPool cmdpool{};check(vkCreateCommandPool(device,&ci,nullptr,&cmdpool));
     VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};ca.commandPool=cmdpool;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=1;VkCommandBuffer cmd{};check(vkAllocateCommandBuffers(device,&ca,&cmd));
     auto transition=[&](VkImage im,VkImageAspectFlags aspect,VkImageLayout from,VkImageLayout to,VkPipelineStageFlags2 src,VkAccessFlags2 sr,VkPipelineStageFlags2 dst,VkAccessFlags2 dr){
@@ -140,7 +148,7 @@ int main(int argc,char** argv){
     bool depthReady=false, depthRead=false, matterReady=false;
     constexpr auto DS=VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
     constexpr auto FS=VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, CA=VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-    auto render=[&](float factor,bool live,bool smooth=false,uint32_t count=1,float zoom=3.f,float radius=.2f,int view=0,const char* name=nullptr){
+    auto render=[&](float factor,bool live,bool smooth=false,uint32_t count=1,float zoom=3.f,float radius=.2f,int view=0,const char* name=nullptr,uint32_t guideCount=0){
         bind(first.buffer,live?first.buffer:second.buffer);
         check(vkResetCommandBuffer(cmd,0));VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};check(vkBeginCommandBuffer(cmd,&begin));
         VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};host.srcStageMask=VK_PIPELINE_STAGE_2_HOST_BIT;host.srcAccessMask=VK_ACCESS_2_HOST_WRITE_BIT;host.dstStageMask=VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;host.dstAccessMask=VK_ACCESS_2_SHADER_READ_BIT;
@@ -158,6 +166,12 @@ int main(int argc,char** argv){
             transition(depth.im,depth.aspect,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,DS,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,FS,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);matterReady=depthRead=true;
             color.imageView=imageView;ri.pDepthAttachment=nullptr;vkCmdBeginRendering(cmd,&ri);
             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,composite);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,surfacePL,0,1,&surfaceSet,0,nullptr);vkCmdPushConstants(cmd,surfacePL,VK_SHADER_STAGE_FRAGMENT_BIT,0,32,push);vkCmdDraw(cmd,3,1,0,0);vkCmdEndRendering(cmd);
+        }
+        if(guideCount){
+            transition(picture,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,CA,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,CA,VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            color.imageView=imageView;color.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;ri.pDepthAttachment=nullptr;vkCmdBeginRendering(cmd,&ri);
+            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,guides);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,guidePL,0,1,&guideSet,0,nullptr);
+            float overlay[8]={0,0,zoom,1,float(W),float(H),0,0};vkCmdPushConstants(cmd,guidePL,VK_SHADER_STAGE_VERTEX_BIT,0,32,overlay);vkCmdDraw(cmd,6,guideCount,0,0);vkCmdEndRendering(cmd);
         }
         transition(picture,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
         VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.imageExtent={W,H,1};vkCmdCopyImageToBuffer(cmd,picture,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,readback.buffer,1,&copy);
@@ -188,13 +202,22 @@ int main(int argc,char** argv){
     const auto* pixels=static_cast<const uint8_t*>(readback.data);
     for(auto [x,y]:{std::pair{0u,0u},std::pair{W-1,0u},std::pair{0u,H-1},std::pair{W-1,H-1}}){const auto* q=pixels+4*(y*W+x);assert(q[0]==0&&q[1]==0&&q[2]==0);}
     assert(std::memcmp(first.data,scene.particles.data(),N*sizeof(Particle))==0);
+    auto forecast=predictApproach(scene.particles,earth.radius,theia.radius);
+    assert(forecast.hits&&forecast.segments.size()>0&&forecast.segments.size()<256);
+    std::memcpy(guideBuffer.data,forecast.segments.data(),forecast.segments.size()*sizeof(PreviewSegment));
+    render(0,true,true,N,7.8f,.8f*.1f,0,"approach-forecast.ppm",uint32_t(forecast.segments.size()));
+    uint32_t cyan=0,amber=0;
+    for(uint32_t i=0;i<W*H;i++){auto q=pixels+4*i;cyan+=q[0]<90&&q[1]>170&&q[2]>180;amber+=q[0]>235&&q[1]>145&&q[1]<180&&q[2]<75;}
+    std::cout<<"Approach overlay pixels: "<<cyan<<" cyan, "<<amber<<" amber\n";
+    assert(cyan>20&&amber>20);
+    vkDestroyPipeline(device,guides,nullptr);vkDestroyShaderModule(device,gv,nullptr);vkDestroyShaderModule(device,gf,nullptr);vkDestroyPipelineLayout(device,guidePL,nullptr);vkDestroyDescriptorPool(device,guidePool,nullptr);vkDestroyDescriptorSetLayout(device,guideLayout,nullptr);
     std::cout<<"PASS surface reconstruction and exact replay with real staged ANEOS particles\n";
     vkDestroyPipeline(device,particles,nullptr);vkDestroyPipeline(device,composite,nullptr);vkDestroyShaderModule(device,sv,nullptr);vkDestroyShaderModule(device,sf,nullptr);
     vkDestroyPipelineLayout(device,surfacePL,nullptr);vkDestroyDescriptorPool(device,surfacePool,nullptr);vkDestroyDescriptorSetLayout(device,surfaceLayout,nullptr);vkDestroySampler(device,sampler,nullptr);
     for(auto image:{matter,depth}){vkDestroyImageView(device,image.view,nullptr);vkDestroyImage(device,image.im,nullptr);vkFreeMemory(device,image.mem,nullptr);}
     vkDestroyCommandPool(device,cmdpool,nullptr);vkDestroyPipeline(device,pipe,nullptr);vkDestroyShaderModule(device,vs,nullptr);vkDestroyShaderModule(device,fs,nullptr);vkDestroyPipelineLayout(device,layout,nullptr);vkDestroyDescriptorPool(device,pool,nullptr);vkDestroyDescriptorSetLayout(device,ds,nullptr);
     vkDestroyImageView(device,imageView,nullptr);vkDestroyImage(device,picture,nullptr);vkFreeMemory(device,imageMemory,nullptr);
-    for(auto b:{first,second,readback}){vkUnmapMemory(device,b.memory);vkDestroyBuffer(device,b.buffer,nullptr);vkFreeMemory(device,b.memory,nullptr);}
+    for(auto b:{first,second,readback,guideBuffer}){vkUnmapMemory(device,b.memory);vkDestroyBuffer(device,b.buffer,nullptr);vkFreeMemory(device,b.memory,nullptr);}
     vkDestroyDevice(device,nullptr);destroyDebug(instance,messenger,nullptr);vkDestroyInstance(instance,nullptr);assert(errors==0);
     std::cout<<"PASS actual replay shader endpoint interpolation, reverse/live return and unchanged particle buffers\n";
 }

@@ -70,14 +70,21 @@ jobs:
           glslc --target-env=vulkan1.0 app/src/main/shaders/surface.frag -o /tmp/surface.frag.spv
           spirv-val --target-env vulkan1.0 /tmp/surface.vert.spv
           spirv-val --target-env vulkan1.0 /tmp/surface.frag.spv
-          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_picture_test.cpp app/src/main/cpp/physics.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp -lvulkan -o /tmp/picture-test
-          /tmp/picture-test /tmp/particle.vert.spv /tmp/particle.frag.spv /tmp/surface.vert.spv /tmp/surface.frag.spv /tmp/theia-aneos.bin
+          glslc --target-env=vulkan1.0 app/src/main/shaders/preview.vert -o /tmp/preview.vert.spv
+          glslc --target-env=vulkan1.0 app/src/main/shaders/preview.frag -o /tmp/preview.frag.spv
+          spirv-val --target-env vulkan1.0 /tmp/preview.vert.spv
+          spirv-val --target-env vulkan1.0 /tmp/preview.frag.spv
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/orbit_preview_test.cpp app/src/main/cpp/orbit_preview.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp -o /tmp/orbit-test
+          /tmp/orbit-test /tmp/theia-aneos.bin
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_picture_test.cpp app/src/main/cpp/physics.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp app/src/main/cpp/orbit_preview.cpp -lvulkan -o /tmp/picture-test
+          /tmp/picture-test /tmp/particle.vert.spv /tmp/particle.frag.spv /tmp/surface.vert.spv /tmp/surface.frag.spv /tmp/theia-aneos.bin /tmp/preview.vert.spv /tmp/preview.frag.spv
       - uses: actions/upload-artifact@v4
         with:
           name: theia-particle-picture-comparison
           path: |
             bare-particles.ppm
             particle-surface.ppm
+            approach-forecast.ppm
           if-no-files-found: error
           retention-days: 3
   android:

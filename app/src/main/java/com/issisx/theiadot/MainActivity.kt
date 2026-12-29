@@ -50,6 +50,7 @@ internal object Native {
     external fun reset(p: Long, n: Int, angle: Float, speed: Float, ratio: Float, core: Float, seed: Int, spin: Float)
     external fun frame(p: Long, running: Boolean, yaw: Float, pitch: Float, zoom: Float, view: Int, heat: Int): Float
     external fun frameError(p: Long): String?
+    external fun forecast(p: Long): FloatArray
     external fun contactMph(p: Long): Float
     external fun energyDrift(p: Long): Float
     external fun angularDrift(p: Long): Float
@@ -62,7 +63,7 @@ internal object Native {
 }
 data class ImpactSetup(val count: Int=4096, val angle: Float=45f,val speed: Float=1.1f,val ratio:Float=.12f,val core:Float=.31f,val seed:Int=17,val spin:Float=0f)
 data class ReplayStatus(val first:Float=0f,val last:Float=0f,val count:Int=0,val active:Boolean=false,val failed:Boolean=false,val direction:Int=0,val problem:String?=null)
-data class FrameStatus(val time:Float=0f,val fps:Float=0f,val ready:Boolean=false,val error:String?=null,val contactMph:Float=0f,val applied:ImpactSetup?=null,val energyDrift:Float=Float.NaN,val angularDrift:Float=Float.NaN,val replay:ReplayStatus=ReplayStatus())
+data class FrameStatus(val time:Float=0f,val fps:Float=0f,val ready:Boolean=false,val error:String?=null,val contactMph:Float=0f,val applied:ImpactSetup?=null,val energyDrift:Float=Float.NaN,val angularDrift:Float=Float.NaN,val replay:ReplayStatus=ReplayStatus(),val forecastMinutes:Float=Float.NaN,val forecastMiles:Float=Float.NaN)
 
 private class Simulation(context:Context, private val status:(FrameStatus)->Unit) {
     private val app=context.applicationContext
@@ -146,7 +147,8 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
                         val bounds=Native.replayInfo(ptr)
                         replayFirst=bounds[0];replayLast=bounds[1];nativeReplay=bounds[4]>0f
                         val history=ReplayStatus(bounds[0],bounds[1],bounds[3].toInt(),nativeReplay,bounds[5]>0f,replayDirection,replayProblem)
-                        main.post{status(FrameStatus(t,fps,true,refusal,mph,actual,energy,angular,history))}
+                        val forecast=if(t==0f&&!nativeReplay)Native.forecast(ptr) else floatArrayOf(Float.NaN,Float.NaN)
+                        main.post{status(FrameStatus(t,fps,true,refusal,mph,actual,energy,angular,history,forecast[0],forecast[1]))}
                     }
                 }
                 handler.postDelayed(this,if(foreground) 8L else 250L)
@@ -177,7 +179,7 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
         val revision=requestedPreview.incrementAndGet()
         handler.removeCallbacksAndMessages(previewToken)
         handler.postAtTime({
-            if(ptr!=0L&&!stopped&&requestedPreview.get()==revision)try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);applied=p;appliedRevision=revision;nativeReplay=false;replayProblem=null;failure=null;lastTime=0f;handler.removeCallbacks(loop);if(attached)handler.post(loop);val mph=Native.contactMph(ptr);main.post{status(FrameStatus(0f,0f,attached,null,mph,p))}}catch(t:Throwable){reportFailure(t)}
+            if(ptr!=0L&&!stopped&&requestedPreview.get()==revision)try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);applied=p;appliedRevision=revision;nativeReplay=false;replayProblem=null;failure=null;lastTime=0f;handler.removeCallbacks(loop);if(attached)handler.post(loop);val mph=Native.contactMph(ptr);val forecast=Native.forecast(ptr);main.post{status(FrameStatus(0f,0f,attached,null,mph,p,forecastMinutes=forecast[0],forecastMiles=forecast[1]))}}catch(t:Throwable){reportFailure(t)}
         },previewToken,android.os.SystemClock.uptimeMillis()+100)
     }
     private val previewToken=Any()
@@ -215,7 +217,8 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
                 val p=ImpactSetup(b[0],Float.fromBits(b[1]),Float.fromBits(b[2]),Float.fromBits(b[3]),Float.fromBits(b[4]),b[5],Float.fromBits(b[6]))
                 lastTime=Float.fromBits(b[7]);yaw=Float.fromBits(b[8]);pitch=Float.fromBits(b[9]);zoom=Float.fromBits(b[10]);view=b[11]
                 setup=p;applied=p;appliedRevision=revision;nativeReplay=false;replayProblem=null;failure=null;count=0;lastReport=0
-                val next=FrameStatus(lastTime,0f,true,null,Float.fromBits(b[12]),p,Float.fromBits(b[13]),Float.fromBits(b[14]))
+                val forecast=if(lastTime==0f)Native.forecast(ptr) else floatArrayOf(Float.NaN,Float.NaN)
+                val next=FrameStatus(lastTime,0f,true,null,Float.fromBits(b[12]),p,Float.fromBits(b[13]),Float.fromBits(b[14]),forecastMinutes=forecast[0],forecastMiles=forecast[1])
                 main.post{status(next);result(p,null)}
             }catch(t:Throwable){
                 // Native validates and allocates before replacing a run.
@@ -337,6 +340,10 @@ class MainActivity:ComponentActivity(){
                             Text("THEIA",fontSize=13.sp,fontWeight=FontWeight.Bold,letterSpacing=5.sp,color=Muted)
                             Text(if(frame.error!=null)if(frame.ready)"SIMULATION PAUSED" else "GPU unavailable" else if(frame.replay.active)"REPLAY" else if(playing)"LIVE IMPACT" else if(frame.time>0)"PAUSED" else "APPROACH",fontSize=25.sp,fontWeight=FontWeight.SemiBold,color=Ink)
                             Text(if(frame.error!=null)frame.error.orEmpty() else if(frame.ready)"%.1f min    ·    %d frames/s".format(frame.time*805/60,frame.fps.roundToInt()) else "Starting Vulkan…",fontSize=12.sp,color=Muted)
+                            if(frame.ready&&!playing&&frame.time==0f&&!frame.replay.active&&frame.forecastMinutes.isFinite()){
+                                Text("Forecast: %.1f min to contact".format(frame.forecastMinutes),fontSize=11.sp,color=Color(0xFF70C3D7))
+                                Text("Impact offset: %,.0f mi".format(frame.forecastMiles),fontSize=11.sp,color=Color(0xFFE8AE62))
+                            }
                         }
                         Text("Drag to orbit  ·  Pinch to zoom",Modifier.align(Alignment.BottomStart).padding(14.dp),fontSize=11.sp,color=Muted)
                         TextButton(onClick={showControls=!showControls},modifier=Modifier.align(Alignment.TopEnd).padding(8.dp)){Text(if(showControls)"Hide controls" else "Controls",color=Ink)}
