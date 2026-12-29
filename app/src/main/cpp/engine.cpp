@@ -71,7 +71,7 @@ public:
     bool depthReady=false, running=false, swapDirty=false;
     std::string error;
     impact::ReplayRing replay;
-    bool replaying=false;
+    bool replaying=false,replayPairDistinct=false;
     float replayTime=0,replayBlend=0,lastCapture=-1;
     Buffer replayA{},replayB{};
     std::shared_ptr<const impact::ReplayFrame> aFrame,bFrame;
@@ -225,11 +225,18 @@ public:
         vkUpdateDescriptorSets(device,2,w,0,nullptr);
     }
     void releaseReplayPicture(){
-        destroyBuffer(replayA);destroyBuffer(replayB);aFrame.reset();bFrame.reset();replaying=false;replayBlend=0;
+        destroyBuffer(replayA);destroyBuffer(replayB);aFrame.reset();bFrame.reset();replaying=false;replayPairDistinct=false;replayBlend=0;
     }
     // Allocate the replacement before retiring the current run. A failed
     // open or allocation leaves the previous particles and descriptors valid.
     void installParticles(std::span<const impact::Particle> scene,const impact::SpatialState& state){
+        // Same particle count: the engine has already allocated exactly this
+        // shape. Reset, reopen and branch can reuse it without allocation.
+        if(particles.map&&spatialBuffers[5].map&&params.count==scene.size()){
+            std::memcpy(particles.map,scene.data(),scene.size_bytes());
+            std::memcpy(spatialBuffers[5].map,&state,sizeof(state));
+            bindPicture(particles,particles,scene.size());releaseReplayPicture();return;
+        }
         Buffer nextParticles{},nextForces{};std::array<Buffer,8> nextSpatial{};
         try{
             nextParticles=makeBuffer(scene.size_bytes(),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,true);
@@ -319,6 +326,11 @@ public:
     float seekReplay(float requested){
         auto pair=replay.bracket(requested);
         if(!pair.a||!pair.b)throw std::runtime_error("No replay has been recorded yet");
+        // Moving within the currently bound bracket changes just the draw
+        // push constant. No wait, mapped write, decompression or rebind.
+        if(replaying&&aFrame==pair.a&&((pair.a==pair.b&&!replayPairDistinct)||(pair.a!=pair.b&&replayPairDistinct&&bFrame==pair.b))){
+            replayBlend=pair.blend;replayTime=std::lerp(pair.a->info.time,pair.b->info.time,pair.blend);return replayTime;
+        }
         check(vkDeviceWaitIdle(device),"wait seek");
         if(!replayA.b||!replayB.b){
             Buffer a{},b{};
@@ -343,7 +355,7 @@ public:
         aFrame=pair.a;
         if(pair.a!=pair.b)bFrame=pair.b;
         bindPicture(replayA,pair.a==pair.b?replayA:replayB,params.count);
-        replaying=true;replayBlend=pair.blend;replayTime=std::lerp(pair.a->info.time,pair.b->info.time,pair.blend);
+        replaying=true;replayPairDistinct=pair.a!=pair.b;replayBlend=pair.blend;replayTime=std::lerp(pair.a->info.time,pair.b->info.time,pair.blend);
         return replayTime;
     }
     void exitReplay(){

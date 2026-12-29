@@ -361,7 +361,7 @@ class MainActivity:ComponentActivity(){
                             Text("Tree estimate · — means the reference is near zero or unavailable",fontSize=10.sp,color=Muted)
                         }
                         if(frame.replay.active){
-                            Text("Replay · ${frame.replay.count} recorded frames",color=Ink,fontSize=14.sp,fontWeight=FontWeight.Medium)
+                            Text("Replay · ${frame.replay.count} frames · "+when{frame.replay.direction>0->"Playing";frame.replay.direction<0->"Reverse";else->"Paused"},color=Ink,fontSize=14.sp,fontWeight=FontWeight.Medium)
                             if(frame.replay.last>frame.replay.first){
                                 Slider(value=(scrubPreview ?: frame.time).coerceIn(frame.replay.first,frame.replay.last),
                                     onValueChange={scrubPreview=it;sim.seek(it)},onValueChangeFinished={scrubPreview=null},
