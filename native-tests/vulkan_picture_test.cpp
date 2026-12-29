@@ -182,8 +182,8 @@ int main(int argc,char** argv){
     auto earth=hydrostaticPlanet(eos,1.,params.core),theia=hydrostaticPlanet(eos,params.massRatio,params.core);
     auto scene=profileScene(params,eos,earth,theia);
     std::memcpy(first.data,scene.particles.data(),N*sizeof(Particle));
-    auto raw=render(0,true,false,N,5.4f,.8f*.1f,4,"bare-particles.ppm");
-    auto smoothCenter=render(0,true,true,N,5.4f,.8f*.1f,0,"particle-surface.ppm");
+    auto raw=render(0,true,false,N,7.8f,.8f*.1f,4,"bare-particles.ppm");
+    auto smoothCenter=render(0,true,true,N,7.8f,.8f*.1f,0,"particle-surface.ppm");
     assert(std::abs(raw-smoothCenter)<12);
     const auto* pixels=static_cast<const uint8_t*>(readback.data);
     for(auto [x,y]:{std::pair{0u,0u},std::pair{W-1,0u},std::pair{0u,H-1},std::pair{W-1,H-1}}){const auto* q=pixels+4*(y*W+x);assert(q[0]==0&&q[1]==0&&q[2]==0);}

@@ -20,8 +20,10 @@ void main(){
     // A sphere occupies its measured volume, with bounded visual overlap between samples.
     if(pc.opts.w>0.5)size=clamp(1.65*pow(max(q.pos.w/(4.1887902*max(q.therm.x,1e-9)),1e-15),1./3.),.18*size,2.2*size);
     shape=vec3(z,size,pc.opts.w);
-    vec2 pos=vec2(dot(x,r)/asp,dot(x,up))*1.85/max(z,.1);
-    vec2 wide=vec2(size/asp,size)*1.85/max(z,.1);
+    // Preserve the horizontal field on a narrow cover screen rather than cropping the impactor.
+    float projection=1.85*min(asp,1.);
+    vec2 pos=vec2(dot(x,r)/asp,dot(x,up))*projection/max(z,.1);
+    vec2 wide=vec2(size/asp,size)*projection/max(z,.1);
     gl_Position=vec4(pos+uv*wide,clamp(z/100.,0.,1.),1.);
     if(z<.15)gl_Position=vec4(3.,3.,1.,1.);
     float t=q.therm.z, iron=q.therm.w;
@@ -29,7 +31,7 @@ void main(){
     vec3 hot=mix(vec3(.32,.055,.02),vec3(1.,.82,.4),heat);
     vec3 cool=mix(vec3(.115,.15,.18),vec3(.22,.092,.06),iron);
     if(pc.opts.y<.5||pc.opts.y>3.5){color=mix(cool,hot,smoothstep(1200.,3200.,t));brightness=.35+1.3*heat;
-        if(pc.opts.w>.5){color=mix(mix(vec3(.24,.21,.18),vec3(.29,.15,.09),iron),hot,smoothstep(1600.,4200.,t));brightness=1.6*smoothstep(1800.,6500.,t);}}
+        if(pc.opts.w>.5){color=mix(mix(vec3(.092,.073,.055),vec3(.15,.065,.029),iron),hot,smoothstep(1600.,4200.,t));brightness=1.6*smoothstep(1800.,6500.,t);}}
     else if(pc.opts.y<1.5){color=mix(vec3(.10,.58,.86),vec3(.94,.36,.13),iron);brightness=.9;}
     else if(pc.opts.y<2.5){color=mix(vec3(.18,.31,.83),vec3(1.,.57,.09),clamp(length(q.vel.xyz)/2.,0.,1.));brightness=1.;}
     else {color=mix(vec3(.11,.45,.72),vec3(1.,.27,.05),smoothstep(2100.,3800.,t));brightness=.9;}
