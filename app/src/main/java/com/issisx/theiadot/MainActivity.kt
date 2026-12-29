@@ -35,6 +35,7 @@ import java.io.File
 import java.text.DateFormat
 import java.util.Date
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
@@ -54,9 +55,14 @@ internal object Native {
     external fun angularDrift(p: Long): Float
     external fun saveRun(p: Long, path: String, yaw: Float, pitch: Float, zoom: Float, view: Int)
     external fun openRun(p: Long, path: String): IntArray
+    external fun replayInfo(p: Long): FloatArray
+    external fun seekReplay(p: Long, time: Float): Float
+    external fun exitReplay(p: Long)
+    external fun branchReplay(p: Long): Float
 }
 data class ImpactSetup(val count: Int=4096, val angle: Float=45f,val speed: Float=1.1f,val ratio:Float=.12f,val core:Float=.31f,val seed:Int=17,val spin:Float=0f)
-data class FrameStatus(val time:Float=0f,val fps:Float=0f,val ready:Boolean=false,val error:String?=null,val contactMph:Float=0f,val applied:ImpactSetup?=null,val energyDrift:Float=Float.NaN,val angularDrift:Float=Float.NaN)
+data class ReplayStatus(val first:Float=0f,val last:Float=0f,val count:Int=0,val active:Boolean=false,val failed:Boolean=false,val direction:Int=0,val problem:String?=null)
+data class FrameStatus(val time:Float=0f,val fps:Float=0f,val ready:Boolean=false,val error:String?=null,val contactMph:Float=0f,val applied:ImpactSetup?=null,val energyDrift:Float=Float.NaN,val angularDrift:Float=Float.NaN,val replay:ReplayStatus=ReplayStatus())
 
 private class Simulation(context:Context, private val status:(FrameStatus)->Unit) {
     private val app=context.applicationContext
@@ -81,6 +87,14 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
     private var applied:ImpactSetup?=null
     private val requestedPreview=AtomicLong(0)
     private var appliedRevision=-1L
+    private val pendingSeek=AtomicReference<Float?>(null)
+    @Volatile private var replayDirection=0
+    @Volatile var replaySpeed=1f
+    private var nativeReplay=false
+    private var replayFirst=0f
+    private var replayLast=0f
+    private var replayWall=0L
+    private var replayProblem:String?=null
     private val pm=app.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val listener=PowerManager.OnThermalStatusChangedListener{thermal=it}
     init{
@@ -98,7 +112,27 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
             if(stopped||!attached||ptr==0L)return
             try{
                 if(foreground){
-                    lastTime=Native.frame(ptr,running,yaw,pitch,zoom,view,thermal)
+                    val clock=android.os.SystemClock.elapsedRealtime()
+                    val requested=pendingSeek.getAndSet(null)
+                    if(requested!=null){
+                        replayDirection=0
+                        try{
+                            lastTime=Native.seekReplay(ptr,requested);nativeReplay=true
+                            val bounds=Native.replayInfo(ptr);replayFirst=bounds[0];replayLast=bounds[1]
+                            replayProblem=null
+                        }catch(t:Throwable){replayProblem=t.message ?: "Could not seek replay"}
+                        replayWall=clock;lastReport=0
+                    }else if(nativeReplay&&replayDirection!=0){
+                        // 1x is 0.2 simulation units per wall second (about
+                        // 2.7 simulated minutes per second), not GPU frame rate.
+                        val dt=((clock-replayWall)/1000f).coerceIn(0f,.1f)
+                        val next=(lastTime+replayDirection*replaySpeed*.2f*dt).coerceIn(replayFirst,replayLast)
+                        try{if(next!=lastTime)lastTime=Native.seekReplay(ptr,next)
+                            if(next<=replayFirst&&replayDirection<0||next>=replayLast&&replayDirection>0)replayDirection=0
+                        }catch(t:Throwable){replayDirection=0;replayProblem=t.message ?: "Could not play replay";lastReport=0}
+                        replayWall=clock
+                    }else replayWall=clock
+                    lastTime=Native.frame(ptr,running&&!nativeReplay,yaw,pitch,zoom,view,thermal)
                     val refusal=Native.frameError(ptr)
                     if(refusal!=null)running=false
                     count++
@@ -109,7 +143,10 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
                         val t=lastTime
                         val mph=Native.contactMph(ptr);val actual=applied
                         val energy=Native.energyDrift(ptr);val angular=Native.angularDrift(ptr)
-                        main.post{status(FrameStatus(t,fps,true,refusal,mph,actual,energy,angular))}
+                        val bounds=Native.replayInfo(ptr)
+                        replayFirst=bounds[0];replayLast=bounds[1];nativeReplay=bounds[4]>0f
+                        val history=ReplayStatus(bounds[0],bounds[1],bounds[3].toInt(),nativeReplay,bounds[5]>0f,replayDirection,replayProblem)
+                        main.post{status(FrameStatus(t,fps,true,refusal,mph,actual,energy,angular,history))}
                     }
                 }
                 handler.postDelayed(this,if(foreground) 8L else 250L)
@@ -136,17 +173,17 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
         complete.await(2,TimeUnit.SECONDS)
     }
     fun preview(p:ImpactSetup){
-        setup=p; running=false
+        setup=p; running=false;replayDirection=0;pendingSeek.set(null)
         val revision=requestedPreview.incrementAndGet()
         handler.removeCallbacksAndMessages(previewToken)
         handler.postAtTime({
-            if(ptr!=0L&&!stopped&&requestedPreview.get()==revision)try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);applied=p;appliedRevision=revision;failure=null;lastTime=0f;handler.removeCallbacks(loop);if(attached)handler.post(loop);val mph=Native.contactMph(ptr);main.post{status(FrameStatus(0f,0f,attached,null,mph,p))}}catch(t:Throwable){reportFailure(t)}
+            if(ptr!=0L&&!stopped&&requestedPreview.get()==revision)try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);applied=p;appliedRevision=revision;nativeReplay=false;replayProblem=null;failure=null;lastTime=0f;handler.removeCallbacks(loop);if(attached)handler.post(loop);val mph=Native.contactMph(ptr);main.post{status(FrameStatus(0f,0f,attached,null,mph,p))}}catch(t:Throwable){reportFailure(t)}
         },previewToken,android.os.SystemClock.uptimeMillis()+100)
     }
     private val previewToken=Any()
     fun start(){
         handler.post{
-            if(attached&&failure==null){
+            if(attached&&failure==null&&!nativeReplay){
                 // Never start before a pending preview has been applied.
                 handler.removeCallbacksAndMessages(previewToken)
                 val revision=requestedPreview.get()
@@ -156,6 +193,7 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
         }
     }
     fun saveRun(file:File, result:(String?)->Unit){
+        replayDirection=0
         val y=yaw;val p=pitch;val z=zoom;val v=view
         handler.post{
             if(stopped||ptr==0L||!attached||appliedRevision!=requestedPreview.get()){
@@ -166,7 +204,7 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
         }
     }
     fun openRun(file:File,result:(ImpactSetup?,String?)->Unit){
-        running=false;handler.removeCallbacksAndMessages(previewToken)
+        running=false;replayDirection=0;pendingSeek.set(null);handler.removeCallbacksAndMessages(previewToken)
         val revision=requestedPreview.incrementAndGet()
         handler.post{
             if(stopped||ptr==0L||!attached||requestedPreview.get()!=revision){
@@ -176,7 +214,7 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
                 val b=Native.openRun(ptr,file.absolutePath)
                 val p=ImpactSetup(b[0],Float.fromBits(b[1]),Float.fromBits(b[2]),Float.fromBits(b[3]),Float.fromBits(b[4]),b[5],Float.fromBits(b[6]))
                 lastTime=Float.fromBits(b[7]);yaw=Float.fromBits(b[8]);pitch=Float.fromBits(b[9]);zoom=Float.fromBits(b[10]);view=b[11]
-                setup=p;applied=p;appliedRevision=revision;failure=null;count=0;lastReport=0
+                setup=p;applied=p;appliedRevision=revision;nativeReplay=false;replayProblem=null;failure=null;count=0;lastReport=0
                 val next=FrameStatus(lastTime,0f,true,null,Float.fromBits(b[12]),p,Float.fromBits(b[13]),Float.fromBits(b[14]))
                 main.post{status(next);result(p,null)}
             }catch(t:Throwable){
@@ -187,7 +225,24 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
             }
         }
     }
-    fun pause(){running=false}
+    fun seek(time:Float){running=false;replayDirection=0;pendingSeek.set(time)}
+    fun playReplay(direction:Int){replayDirection=direction.coerceIn(-1,1)}
+    fun returnLive(result:(String?)->Unit){
+        pendingSeek.set(null);replayDirection=0;running=false
+        handler.post{
+            val error=try{if(ptr==0L||stopped)error("Vulkan is not ready");Native.exitReplay(ptr);nativeReplay=false;replayProblem=null;lastReport=0;null}catch(t:Throwable){t.message ?: "Could not return live"}
+            main.post{result(error)}
+        }
+    }
+    fun branchReplay(result:(String?)->Unit){
+        pendingSeek.set(null);replayDirection=0;running=false
+        handler.post{
+            val error=try{if(ptr==0L||stopped)error("Vulkan is not ready");lastTime=Native.branchReplay(ptr);nativeReplay=false;replayProblem=null;lastReport=0;running=true;null}catch(t:Throwable){t.message ?: "Could not branch"}
+            main.post{result(error)}
+        }
+    }
+    fun pause(){running=false;replayDirection=0}
+
     fun close(){
         running=false;pm.removeThermalStatusListener(listener)
         handler.post{stopped=true;handler.removeCallbacksAndMessages(null);if(ptr!=0L){Native.destroy(ptr);ptr=0};worker.quitSafely()}
@@ -244,6 +299,8 @@ class MainActivity:ComponentActivity(){
                 var runBusy by remember{mutableStateOf(false)}
                 var runMessage by remember{mutableStateOf<String?>(null)}
                 var deleteFile by remember{mutableStateOf<File?>(null)}
+                var playbackSpeed by remember{mutableFloatStateOf(1f)}
+                var scrubPreview by remember{mutableStateOf<Float?>(null)}
                 if(savedDialog)AlertDialog(onDismissRequest={if(!runBusy)savedDialog=false},title={Text("Saved runs")},
                     text={Column(Modifier.verticalScroll(rememberScrollState())){
                         runMessage?.let{Text(it,fontSize=12.sp,color=Muted)}
@@ -277,7 +334,7 @@ class MainActivity:ComponentActivity(){
                         AndroidView(factory={VulkanView(it,sim)},modifier=Modifier.fillMaxSize())
                         Column(Modifier.align(Alignment.TopStart).padding(18.dp)){
                             Text("THEIA",fontSize=13.sp,fontWeight=FontWeight.Bold,letterSpacing=5.sp,color=Muted)
-                            Text(if(frame.error!=null)if(frame.ready)"SIMULATION PAUSED" else "GPU unavailable" else if(playing)"LIVE IMPACT" else if(frame.time>0)"PAUSED" else "APPROACH",fontSize=25.sp,fontWeight=FontWeight.SemiBold,color=Ink)
+                            Text(if(frame.error!=null)if(frame.ready)"SIMULATION PAUSED" else "GPU unavailable" else if(frame.replay.active)"REPLAY" else if(playing)"LIVE IMPACT" else if(frame.time>0)"PAUSED" else "APPROACH",fontSize=25.sp,fontWeight=FontWeight.SemiBold,color=Ink)
                             Text(if(frame.error!=null)frame.error.orEmpty() else if(frame.ready)"%.1f min    ·    %d frames/s".format(frame.time*805/60,frame.fps.roundToInt()) else "Starting Vulkan…",fontSize=12.sp,color=Muted)
                         }
                         Text("Drag to orbit  ·  Pinch to zoom",Modifier.align(Alignment.BottomStart).padding(14.dp),fontSize=11.sp,color=Muted)
@@ -288,27 +345,51 @@ class MainActivity:ComponentActivity(){
                     Column(mod.background(Background).padding(horizontal=18.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(9.dp)){
                         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween){
                             Text("IMPACT INSTRUMENT",fontSize=11.sp,letterSpacing=2.sp,color=Muted)
-                            Text("0.4.0 · ANEOS tree solver",fontSize=10.sp,color=Muted)
+                            Text("0.5.0 · ANEOS tree solver",fontSize=10.sp,color=Muted)
                         }
                         Button(enabled=frame.ready&&!runBusy,onClick={
-                            if(playing){sim.pause();playing=false}else{sim.start();playing=true;dirty=true}
+                            if(frame.replay.active){sim.returnLive{error->runMessage=error;playing=false}}
+                            else if(playing){sim.pause();playing=false}else{sim.start();playing=true;dirty=true}
                         },modifier=Modifier.fillMaxWidth().height(50.dp),colors=ButtonDefaults.buttonColors(containerColor=Accent,contentColor=Background)){
-                            Text(if(playing)"PAUSE" else if(frame.time>0)"RESUME" else "START",fontSize=18.sp,fontWeight=FontWeight.Bold)
+                            Text(if(frame.replay.active)"RETURN TO LIVE" else if(playing)"PAUSE" else if(frame.time>0)"RESUME" else "START",fontSize=18.sp,fontWeight=FontWeight.Bold)
                         }
-                        if(frame.time>0||dirty)OutlinedButton(enabled=!runBusy,onClick={change(setup)},modifier=Modifier.fillMaxWidth()){Text("New crash")}
-                        if(frame.time>0f){
+                        if((frame.time>0||dirty)&&!frame.replay.active)OutlinedButton(enabled=!runBusy,onClick={change(setup)},modifier=Modifier.fillMaxWidth()){Text("New crash")}
+                        if(frame.time>0f&&!frame.replay.active){
                             val e=if(frame.energyDrift.isFinite())"%+.4f%%".format(frame.energyDrift) else "—"
                             val a=if(frame.angularDrift.isFinite())"%.4f%%".format(frame.angularDrift) else "—"
                             Text("Energy drift $e · Angular drift $a",fontSize=12.sp,color=Ink)
                             Text("Tree estimate · — means the reference is near zero or unavailable",fontSize=10.sp,color=Muted)
                         }
+                        if(frame.replay.active){
+                            Text("Replay · ${frame.replay.count} recorded frames",color=Ink,fontSize=14.sp,fontWeight=FontWeight.Medium)
+                            if(frame.replay.last>frame.replay.first){
+                                Slider(value=(scrubPreview ?: frame.time).coerceIn(frame.replay.first,frame.replay.last),
+                                    onValueChange={scrubPreview=it;sim.seek(it)},onValueChangeFinished={scrubPreview=null},
+                                    valueRange=frame.replay.first..frame.replay.last)
+                                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(4.dp)){
+                                    OutlinedButton(onClick={sim.playReplay(-1)},modifier=Modifier.weight(1f)){Text("Reverse")}
+                                    OutlinedButton(onClick={sim.playReplay(0)},modifier=Modifier.weight(1f)){Text("Pause")}
+                                    OutlinedButton(onClick={sim.playReplay(1)},modifier=Modifier.weight(1f)){Text("Play")}
+                                }
+                                Setting("Playback speed","%.1f×".format(playbackSpeed),playbackSpeed,.1f..4f){playbackSpeed=it;sim.replaySpeed=it}
+                                Text("1× shows 2.7 simulated minutes per second.",fontSize=10.sp,color=Muted)
+                            }
+                            OutlinedButton(enabled=!runBusy,onClick={
+                                runBusy=true;sim.branchReplay{error->runBusy=false;runMessage=error;playing=error==null;dirty=true}
+                            },modifier=Modifier.fillMaxWidth()){Text("Branch from nearest recorded frame")}
+                            Text("Branching replaces later buffered frames. Return to live to keep them.",fontSize=10.sp,color=Muted)
+                        }else if(frame.replay.count>1){
+                            OutlinedButton(enabled=frame.ready&&!runBusy,onClick={playing=false;sim.seek(frame.replay.first)},modifier=Modifier.fillMaxWidth()){Text("Replay (${frame.replay.count} frames)")}
+                        }
+                        frame.replay.problem?.let{Text(it,fontSize=11.sp,color=Muted)}
+                        if(frame.replay.failed)Text("Replay recording stopped: compression or memory limit.",fontSize=11.sp,color=Muted)
                         OutlinedButton(enabled=frame.ready&&!runBusy&&frame.applied==setup,onClick={
                             if(!runDirectory.exists()&&!runDirectory.mkdirs()){runMessage="Could not create saved-run folder"}
                             else {runBusy=true
                                 val file=File(runDirectory,"run-"+System.currentTimeMillis()+".theia")
                                 sim.saveRun(file){error->runBusy=false;runMessage=error ?: "Run saved";saved=savedFiles()}
                             }
-                        },modifier=Modifier.fillMaxWidth()){Text(if(runBusy)"Working…" else "Save this run")}
+                        },modifier=Modifier.fillMaxWidth()){Text(if(runBusy)"Working…" else if(frame.replay.active)"Save nearest recorded frame" else "Save this run")}
                         TextButton(enabled=!runBusy,onClick={saved=savedFiles();savedDialog=true}){Text("Saved runs (${saved.size})")}
                         runMessage?.let{Text(it,fontSize=11.sp,color=Muted)}
                         Text("View",color=Muted,fontSize=11.sp)
@@ -317,7 +398,7 @@ class MainActivity:ComponentActivity(){
                                 FilterChip(selected=view==i,onClick={view=i;sim.view=i},label={Text(name,fontSize=11.sp)},modifier=Modifier.weight(1f))
                             }
                         }
-                        if(!playing&&frame.time==0f&&!dirty&&!runBusy){
+                        if(!playing&&frame.time==0f&&!dirty&&!runBusy&&!frame.replay.active){
                             Text("Approach presets",fontSize=14.sp,fontWeight=FontWeight.Medium,color=Ink)
                             listOf("Moon-forming candidate" to ImpactSetup(setup.count,45f,1.08f,.12f,.31f,setup.seed,0f),
                                    "Glancing impact" to ImpactSetup(setup.count,70f,1.3f,.15f,.31f,setup.seed,0f),
@@ -343,7 +424,7 @@ class MainActivity:ComponentActivity(){
                         }else{
                             Text("GPU ANEOS tree solver · ${setup.count} particles",color=Muted,fontSize=12.sp)
                         }
-                        Text("ANEOS material data: Dou 2024 (CC BY 4.0). Saved runs retain exact particles. Replay playback, radiative cooling, phase fractions and Fold performance are not proven.",fontSize=11.sp,color=Muted)
+                        Text("ANEOS material data: Dou 2024 (CC BY 4.0). Saved runs and replay branches retain exact particles. Radiative cooling, phase fractions and Fold performance are not proven.",fontSize=11.sp,color=Muted)
                         Spacer(Modifier.height(14.dp))
                     }
                 }

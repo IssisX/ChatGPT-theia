@@ -16,7 +16,7 @@ bool ReplayRing::record(const SnapshotInfo& info,std::span<const Particle> parti
     if(particles.size()!=info.params.count||particles.size()<256||particles.size()>250000||
        !std::isfinite(info.time)||info.time<0)return false;
     std::lock_guard lock(mutex_);
-    if(stopping_||busy_||pending_||(!frames_.empty()&&info.time<=frames_.back()->info.time))return false;
+    if(stopping_||failed_||busy_||pending_||(!frames_.empty()&&info.time<=frames_.back()->info.time))return false;
     try{pending_=std::make_unique<Work>(Work{epoch_,info,{particles.begin(),particles.end()}});}
     catch(const std::bad_alloc&){failed_=true;return false;}
     cv_.notify_all();return true;

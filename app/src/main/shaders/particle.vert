@@ -1,13 +1,16 @@
 #version 450
 struct Particle { vec4 pos; vec4 vel; vec4 therm; vec4 home; };
 layout(std430,set=0,binding=0) readonly buffer Particles { Particle p[]; };
+layout(std430,set=0,binding=1) readonly buffer ReplayEndpoint { Particle endpoint[]; };
 layout(push_constant) uniform Push { vec4 cam; vec4 opts; } pc;
 layout(location=0) out vec2 uv;
 layout(location=1) out vec3 color;
 layout(location=2) out float brightness;
 const vec2 corners[6]=vec2[6](vec2(-1,-1),vec2(1,-1),vec2(-1,1),vec2(-1,1),vec2(1,-1),vec2(1,1));
 void main(){
-    Particle q=p[gl_InstanceIndex]; vec3 x=q.pos.xyz; float yaw=pc.cam.x,pitch=pc.cam.y;
+    Particle q=p[gl_InstanceIndex];
+    if(pc.opts.z>0.){Particle next=endpoint[gl_InstanceIndex];q.pos.xyz=mix(q.pos.xyz,next.pos.xyz,pc.opts.z);q.vel.xyz=mix(q.vel.xyz,next.vel.xyz,pc.opts.z);q.therm.xyz=mix(q.therm.xyz,next.therm.xyz,pc.opts.z);}
+    vec3 x=q.pos.xyz; float yaw=pc.cam.x,pitch=pc.cam.y;
     float cy=cos(yaw),sy=sin(yaw),ct=cos(pitch),st=sin(pitch);
     vec3 r=vec3(cy,0.,-sy), up=vec3(sy*st,ct,cy*st), f=vec3(sy*ct,-st,cy*ct);
     float z=pc.cam.z-dot(x,f);float asp=pc.cam.w;

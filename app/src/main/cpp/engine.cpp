@@ -14,13 +14,15 @@
 #include "spatial_schedule.h"
 #include "planet_profile.h"
 #include "run_snapshot.h"
+#include "replay_ring.h"
 #include <memory>
+#include <optional>
 
 namespace {
 void check(VkResult r,const char* what){if(r!=VK_SUCCESS)throw std::runtime_error(std::string(what)+" ("+std::to_string(r)+")");}
 struct Buffer { VkBuffer b=VK_NULL_HANDLE; VkDeviceMemory mem=VK_NULL_HANDLE; void* map=nullptr; };
 struct SimPush { uint32_t count,stage; float dt,h,soft,cooling,spare,spare2; };
-struct DrawPush { float yaw,pitch,zoom,aspect, size,view,width,height; };
+struct DrawPush { float yaw,pitch,zoom,aspect, size,view,replayBlend,unused; };
 static_assert(sizeof(SimPush)==32&&sizeof(DrawPush)==32);
 class Engine {
 public:
@@ -68,6 +70,11 @@ public:
     float energyDrift=NAN,angularDrift=NAN;
     bool depthReady=false, running=false, swapDirty=false;
     std::string error;
+    impact::ReplayRing replay;
+    bool replaying=false;
+    float replayTime=0,replayBlend=0,lastCapture=-1;
+    Buffer replayA{},replayB{};
+    std::shared_ptr<const impact::ReplayFrame> aFrame,bFrame;
     explicit Engine(AAssetManager* a):assets(a){}
     ~Engine(){shutdown();}
     uint32_t memoryType(uint32_t bits,VkMemoryPropertyFlags flags){
@@ -145,7 +152,7 @@ public:
         check(vkAllocateCommandBuffers(device,&ca,&cmd),"command buffer");
         VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};check(vkCreateSemaphore(device,&si,nullptr,&acquired),"acquire semaphore");check(vkCreateSemaphore(device,&si,nullptr,&rendered),"render semaphore");
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};fi.flags=VK_FENCE_CREATE_SIGNALED_BIT;check(vkCreateFence(device,&fi,nullptr,&fence),"fence");
-        VkDescriptorSetLayoutBinding bindings[2]={{0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_VERTEX_BIT,nullptr},{1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}};
+        VkDescriptorSetLayoutBinding bindings[2]={{0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_VERTEX_BIT,nullptr},{1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr}};
         VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};sl.bindingCount=2;sl.pBindings=bindings;
         check(vkCreateDescriptorSetLayout(device,&sl,nullptr,&setLayout),"descriptor layout");
         VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2};VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pi.maxSets=1;pi.poolSizeCount=1;pi.pPoolSizes=&ps;
@@ -211,6 +218,15 @@ public:
         for(uint32_t i=0;i<w.size();i++){w[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};w[i].dstSet=spatialSet;w[i].dstBinding=i;w[i].descriptorCount=1;w[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w[i].pBufferInfo=&infos[i];}
         vkUpdateDescriptorSets(device,w.size(),w.data(),0,nullptr);
     }
+    void bindPicture(Buffer first,Buffer second,size_t count){
+        VkDescriptorBufferInfo infos[2]={{first.b,0,count*sizeof(impact::Particle)},{second.b,0,count*sizeof(impact::Particle)}};
+        VkWriteDescriptorSet w[2]{};
+        for(uint32_t i=0;i<2;i++){w[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};w[i].dstSet=set;w[i].dstBinding=i;w[i].descriptorCount=1;w[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w[i].pBufferInfo=&infos[i];}
+        vkUpdateDescriptorSets(device,2,w,0,nullptr);
+    }
+    void releaseReplayPicture(){
+        destroyBuffer(replayA);destroyBuffer(replayB);aFrame.reset();bFrame.reset();replaying=false;replayBlend=0;
+    }
     // Allocate the replacement before retiring the current run. A failed
     // open or allocation leaves the previous particles and descriptors valid.
     void installParticles(std::span<const impact::Particle> scene,const impact::SpatialState& state){
@@ -225,11 +241,9 @@ public:
             for(auto& b:nextSpatial)destroyBuffer(b);
             destroyBuffer(nextParticles);destroyBuffer(nextForces);throw;
         }
-        VkDescriptorBufferInfo infos[2]={{nextParticles.b,0,scene.size_bytes()},{nextForces.b,0,scene.size()*sizeof(impact::V4)}};
-        VkWriteDescriptorSet w[2]{};for(uint32_t i=0;i<2;i++){w[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};w[i].dstSet=set;w[i].dstBinding=i;w[i].descriptorCount=1;w[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w[i].pBufferInfo=&infos[i];}
-        vkUpdateDescriptorSets(device,2,w,0,nullptr);
+        bindPicture(nextParticles,nextParticles,scene.size());
         releaseSpatialBuffers();destroyBuffer(particles);destroyBuffer(forces);
-        particles=nextParticles;forces=nextForces;spatialBuffers=nextSpatial;
+        particles=nextParticles;forces=nextForces;spatialBuffers=nextSpatial;releaseReplayPicture();
     }
     void reset(impact::Params p){
         if(!device){params=p;return;}
@@ -248,6 +262,7 @@ public:
         params=p;running=false;time=0;energyDrift=angularDrift=NAN;frameSerial=0;error.clear();
         contactMph=float(initial.contactSpeed*std::sqrt(impact::energyUnit)*2.236936292);
         h=std::cbrt(4.19f/float(params.count))*1.3f;
+        replay.reset();lastCapture=-1;
     }
     void readDiagnostics(const impact::SpatialState& state){
         energyDrift=angularDrift=NAN;
@@ -259,26 +274,90 @@ public:
             angularDrift=L>std::max(1e-12,ls*1e-6)?float(100.*std::hypot(double(state.diagnostics[1])-state.baseline[1],double(state.diagnostics[2])-state.baseline[2],double(state.diagnostics[3])-state.baseline[3])/L):NAN;
         }
     }
-    void saveRun(const std::filesystem::path& path,float yaw,float pitch,float zoom,uint32_t view){
-        if(!device||!particles.map)throw std::runtime_error("No live run to save");
-        check(vkDeviceWaitIdle(device),"wait save");
+    impact::SnapshotInfo snapshotInfo(float yaw,float pitch,float zoom,uint32_t view) const {
         impact::SpatialState state{};std::memcpy(&state,spatialBuffers[5].map,sizeof(state));
         impact::SnapshotInfo info;info.params=params;info.time=time;info.h=h;info.contactMph=contactMph;
         std::copy_n(state.baseline,4,info.baseline);std::copy_n(state.diagnostics,4,info.diagnostics);std::copy_n(state.diagnosticMeta,4,info.diagnosticMeta);
-        info.yaw=yaw;info.pitch=pitch;info.zoom=zoom;info.view=view;
-        impact::saveSnapshot(path,info,std::span<const impact::Particle>(static_cast<const impact::Particle*>(particles.map),params.count));
+        info.yaw=yaw;info.pitch=pitch;info.zoom=zoom;info.view=view;return info;
     }
-    impact::SnapshotInfo openRun(const std::filesystem::path& path){
-        auto saved=impact::loadSnapshot(path);const auto& info=saved.info;
+    void capture(float yaw,float pitch,float zoom,uint32_t view){
+        // At most one frame every 16 simulated seconds. A busy compressor
+        // skips the capture and leaves the GPU and render worker moving.
+        if(replaying||!particles.map||(lastCapture>=0&&time-lastCapture<.02f))return;
+        if(replay.record(snapshotInfo(yaw,pitch,zoom,view),
+            std::span<const impact::Particle>(static_cast<const impact::Particle*>(particles.map),params.count)))lastCapture=time;
+    }
+    std::shared_ptr<const impact::ReplayFrame> selectedFrame() const {
+        return replayBlend<.5f||!bFrame?aFrame:bFrame;
+    }
+    void saveRun(const std::filesystem::path& path,float yaw,float pitch,float zoom,uint32_t view){
+        if(!device||!particles.map)throw std::runtime_error("No live run to save");
+        check(vkDeviceWaitIdle(device),"wait save");
+        if(replaying){
+            auto frame=selectedFrame();if(!frame)throw std::runtime_error("No recorded frame");
+            auto saved=impact::ReplayRing::unpack(*frame);
+            saved.info.yaw=yaw;saved.info.pitch=pitch;saved.info.zoom=zoom;saved.info.view=view;
+            impact::saveSnapshot(path,saved.info,saved.particles);
+        }else impact::saveSnapshot(path,snapshotInfo(yaw,pitch,zoom,view),
+            std::span<const impact::Particle>(static_cast<const impact::Particle*>(particles.map),params.count));
+    }
+    impact::SnapshotInfo restoreRun(const impact::SavedSnapshot& saved){
+        const auto& info=saved.info;
         if(!device)throw std::runtime_error("Vulkan is not ready");
-        check(vkDeviceWaitIdle(device),"wait open");
+        check(vkDeviceWaitIdle(device),"wait restore");
         loadEos();
         impact::SpatialState state{};state.stepData[0]=info.time;
         std::copy_n(info.baseline,4,state.baseline);std::copy_n(info.diagnostics,4,state.diagnostics);std::copy_n(info.diagnosticMeta,4,state.diagnosticMeta);
         installParticles(saved.particles,state);
         params=info.params;h=info.h;time=info.time;contactMph=info.contactMph;running=false;frameSerial=0;error.clear();
-        readDiagnostics(state);
-        return info;
+        readDiagnostics(state);return info;
+    }
+    impact::SnapshotInfo openRun(const std::filesystem::path& path){
+        auto saved=impact::loadSnapshot(path);auto info=restoreRun(saved);
+        replay.reset();lastCapture=-1;return info;
+    }
+    float seekReplay(float requested){
+        auto pair=replay.bracket(requested);
+        if(!pair.a||!pair.b)throw std::runtime_error("No replay has been recorded yet");
+        check(vkDeviceWaitIdle(device),"wait seek");
+        if(!replayA.b||!replayB.b){
+            Buffer a{},b{};
+            try{
+                a=makeBuffer(params.count*sizeof(impact::Particle),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,true);
+                b=makeBuffer(params.count*sizeof(impact::Particle),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,true);
+            }catch(...){destroyBuffer(a);destroyBuffer(b);throw;}
+            replayA=a;replayB=b;
+        }
+        // Reuse an endpoint when advancing across a bracket. Decode all
+        // missing endpoints before modifying either mapped picture buffer.
+        bool swapEndpoints=(bFrame==pair.a||aFrame==pair.b)&&pair.a!=pair.b&&aFrame!=pair.a;
+        auto oldA=swapEndpoints?bFrame:aFrame,oldB=swapEndpoints?aFrame:bFrame;
+        std::optional<impact::SavedSnapshot> decodedA,decodedB;
+        if(oldA!=pair.a)decodedA=impact::ReplayRing::unpack(*pair.a);
+        if(pair.a!=pair.b&&oldB!=pair.b)decodedB=impact::ReplayRing::unpack(*pair.b);
+        if((decodedA&&decodedA->particles.size()!=params.count)||(decodedB&&decodedB->particles.size()!=params.count))
+            throw std::runtime_error("Replay particle count mismatch");
+        if(swapEndpoints){std::swap(replayA,replayB);std::swap(aFrame,bFrame);}
+        if(decodedA)std::memcpy(replayA.map,decodedA->particles.data(),decodedA->particles.size()*sizeof(impact::Particle));
+        if(decodedB)std::memcpy(replayB.map,decodedB->particles.data(),decodedB->particles.size()*sizeof(impact::Particle));
+        aFrame=pair.a;
+        if(pair.a!=pair.b)bFrame=pair.b;
+        bindPicture(replayA,pair.a==pair.b?replayA:replayB,params.count);
+        replaying=true;replayBlend=pair.blend;replayTime=std::lerp(pair.a->info.time,pair.b->info.time,pair.blend);
+        return replayTime;
+    }
+    void exitReplay(){
+        if(!replaying)return;
+        check(vkDeviceWaitIdle(device),"wait replay exit");
+        bindPicture(particles,particles,params.count);
+        releaseReplayPicture();
+    }
+    float branchReplay(){
+        if(!replaying||!selectedFrame())throw std::runtime_error("No replay frame selected");
+        auto saved=impact::ReplayRing::unpack(*selectedFrame());
+        restoreRun(saved);
+        replay.truncateAfter(saved.info.time);lastCapture=replay.range().count&&replay.range().last==saved.info.time?saved.info.time:-1.f;
+        return time;
     }
     void destroySwap(){
         if(!device)return;vkDeviceWaitIdle(device);
@@ -340,7 +419,7 @@ public:
     }
     void shutdown(){
         detach();if(device){
-            releaseSpatialBuffers();eos.reset();destroyBuffer(materialBuffer);destroyBuffer(particles);destroyBuffer(forces);
+            releaseSpatialBuffers();releaseReplayPicture();eos.reset();destroyBuffer(materialBuffer);destroyBuffer(particles);destroyBuffer(forces);
             if(spatial)vkDestroyPipeline(device,spatial,nullptr);
             if(spatialPL)vkDestroyPipelineLayout(device,spatialPL,nullptr);
             if(spatialPool)vkDestroyDescriptorPool(device,spatialPool,nullptr);
@@ -376,13 +455,14 @@ public:
         memBarrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_HOST_READ_BIT);
     }
     float draw(bool active,float yaw,float pitch,float zoom,int view,int thermal){
-        if(!surface||!device)return time;
+        if(!surface||!device)return replaying?replayTime:time;
         if(swapDirty||!swap)createSwap();
-        if(!swap)return time;
+        if(!swap)return replaying?replayTime:time;
         check(vkWaitForFences(device,1,&fence,VK_TRUE,UINT64_MAX),"frame fence");
+        if(lastCapture<0)capture(yaw,pitch,zoom,uint32_t(view));
         uint32_t i;VkResult rr=vkAcquireNextImageKHR(device,swap,100000000ull,acquired,VK_NULL_HANDLE,&i);
-        if(rr==VK_TIMEOUT||rr==VK_NOT_READY)return time;
-        if(rr==VK_ERROR_OUT_OF_DATE_KHR){swapDirty=true;return time;}
+        if(rr==VK_TIMEOUT||rr==VK_NOT_READY)return replaying?replayTime:time;
+        if(rr==VK_ERROR_OUT_OF_DATE_KHR){swapDirty=true;return replaying?replayTime:time;}
         if(rr!=VK_SUCCESS&&rr!=VK_SUBOPTIMAL_KHR)check(rr,"acquire");
         check(vkResetFences(device,1,&fence),"reset fence");check(vkResetCommandBuffer(cmd,0),"reset command");
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;check(vkBeginCommandBuffer(cmd,&bi),"begin frame");
@@ -391,7 +471,7 @@ public:
         // Serious thermal state pauses rather than guessing the temperature.
         bool updatedSpatial=false;
         ++frameSerial;
-        if(active&&thermal<4){
+        if(active&&!replaying&&thermal<4){
             // One adaptive step per render, dropping cadence at serious thermal status.
             if(thermal<3||(frameSerial&1u)==0u){scalableStep();updatedSpatial=true;}
         }
@@ -403,7 +483,7 @@ public:
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};ri.renderArea={{0,0},extent};ri.layerCount=1;ri.colorAttachmentCount=1;ri.pColorAttachments=&color;ri.pDepthAttachment=&dep;cmdBeginRendering(cmd,&ri);
         VkViewport vp{0,0,float(extent.width),float(extent.height),0,1};VkRect2D rect{{0,0},extent};vkCmdSetViewport(cmd,0,1,&vp);vkCmdSetScissor(cmd,0,1,&rect);
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,graphics);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&set,0,nullptr);
-        DrawPush dp{yaw,pitch,zoom,float(extent.width)/float(extent.height),.8f*h,float(view),float(extent.width),float(extent.height)};
+        DrawPush dp{yaw,pitch,zoom,float(extent.width)/float(extent.height),.8f*h,float(view),replaying?replayBlend:0.f,0.f};
         vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_VERTEX_BIT,0,32,&dp);vkCmdDraw(cmd,6,params.count,0,0);cmdEndRendering(cmd);
         imageBarrier(images[i],VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,VK_PIPELINE_STAGE_2_NONE,0);
         check(vkEndCommandBuffer(cmd),"end frame");
@@ -419,7 +499,8 @@ public:
             if(state.control[0]==0u)readDiagnostics(state);
             if(state.control[0]!=0u)error=(state.control[0]&2u)?"Neighbor budget exceeded; last complete state preserved":((state.control[3]&32u)?"Material state outside EOS; last complete state preserved":"Numerical step refused; last complete state preserved");else error.clear();
         }
-        return time;
+        capture(yaw,pitch,zoom,uint32_t(view));
+        return replaying?replayTime:time;
     }
 };
 Engine* get(jlong p){return reinterpret_cast<Engine*>(p);}
@@ -432,7 +513,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_issisx_theiadot_Native_destroy(JNIEnv
 extern "C" JNIEXPORT void JNICALL Java_com_issisx_theiadot_Native_reset(JNIEnv* env,jobject,jlong p,jint n,jfloat angle,jfloat speed,jfloat ratio,jfloat core,jint seed,jfloat spin){try{get(p)->reset({uint32_t(n),angle,speed,ratio,core,uint32_t(seed),spin});}catch(const std::exception& e){fail(env,e);}}
 extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_frame(JNIEnv* env,jobject,jlong p,jboolean run,jfloat yaw,jfloat pitch,jfloat zoom,jint view,jint heat){try{return get(p)->draw(run,yaw,pitch,zoom,view,heat);}catch(const std::exception& e){fail(env,e);return 0;}}
 
-extern "C" JNIEXPORT jstring JNICALL Java_com_issisx_theiadot_Native_frameError(JNIEnv* env,jobject,jlong p){auto& error=get(p)->error;return error.empty()?nullptr:env->NewStringUTF(error.c_str());}
+extern "C" JNIEXPORT jstring JNICALL Java_com_issisx_theiadot_Native_frameError(JNIEnv* env,jobject,jlong p){auto* e=get(p);auto& error=e->error;return e->replaying||error.empty()?nullptr:env->NewStringUTF(error.c_str());}
 
 extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_contactMph(JNIEnv*,jobject,jlong p){return get(p)->contactMph;}
 
@@ -457,4 +538,18 @@ extern "C" JNIEXPORT jintArray JNICALL Java_com_issisx_theiadot_Native_openRun(J
             bits(i.contactMph),bits(engine->energyDrift),bits(engine->angularDrift)};
         jintArray result=env->NewIntArray(15);if(result)env->SetIntArrayRegion(result,0,15,values);return result;
     }catch(const std::exception& e){fail(env,e);return nullptr;}
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL Java_com_issisx_theiadot_Native_replayInfo(JNIEnv* env,jobject,jlong p){
+    auto* e=get(p);auto r=e->replay.range();jfloat values[]={r.first,r.last,e->replaying?e->replayTime:e->time,float(r.count),e->replaying?1.f:0.f,r.captureFailed?1.f:0.f};
+    auto out=env->NewFloatArray(6);if(out)env->SetFloatArrayRegion(out,0,6,values);return out;
+}
+extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_seekReplay(JNIEnv* env,jobject,jlong p,jfloat time){
+    try{return get(p)->seekReplay(time);}catch(const std::exception& e){fail(env,e);return 0;}
+}
+extern "C" JNIEXPORT void JNICALL Java_com_issisx_theiadot_Native_exitReplay(JNIEnv* env,jobject,jlong p){
+    try{get(p)->exitReplay();}catch(const std::exception& e){fail(env,e);}
+}
+extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_branchReplay(JNIEnv* env,jobject,jlong p){
+    try{return get(p)->branchReplay();}catch(const std::exception& e){fail(env,e);return 0;}
 }

@@ -28,3 +28,6 @@ The pinned iron/forsterite ANEOS tables and a hydrostatic continuum model replac
 
 ## Next batch
 Live tree-estimated energy/angular vector drift and exact compressed saved-run state. The replay timeline, long-run stable planets, radiative cooling and phase fractions, clumps/orbits, and richer surface rendering are still outstanding.
+
+## 0.4.0 diagnostics and exact saved runs
+Live approximate tree energy and angular vector drift use the same tree gravity potential as the solver, with a guarded zero-reference case. Compressed saved runs preserve exact particle state and camera/settings. The 250k host round-trip and the bit-exact next GPU step after file reopening were verified. Physical phone proof remains outstanding.
