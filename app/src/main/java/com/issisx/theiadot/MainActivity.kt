@@ -53,6 +53,8 @@ internal object Native {
     external fun frame(p: Long, running: Boolean, yaw: Float, pitch: Float, zoom: Float, view: Int, heat: Int): Float
     external fun frameError(p: Long): String?
     external fun diagnosticReport(p: Long): String
+    external fun clumpReport(p: Long): String
+    external fun clumpMarkers(p: Long): FloatArray
     external fun forecast(p: Long): FloatArray
     external fun contactMph(p: Long): Float
     external fun energyDrift(p: Long): Float
@@ -66,7 +68,8 @@ internal object Native {
 }
 data class ImpactSetup(val count: Int=4096, val angle: Float=45f,val speed: Float=1.1f,val ratio:Float=.12f,val core:Float=.31f,val seed:Int=17,val spin:Float=0f)
 data class ReplayStatus(val first:Float=0f,val last:Float=0f,val count:Int=0,val active:Boolean=false,val failed:Boolean=false,val direction:Int=0,val problem:String?=null)
-data class FrameStatus(val time:Float=0f,val fps:Float=0f,val ready:Boolean=false,val error:String?=null,val contactMph:Float=0f,val applied:ImpactSetup?=null,val energyDrift:Float=Float.NaN,val angularDrift:Float=Float.NaN,val replay:ReplayStatus=ReplayStatus(),val forecastMinutes:Float=Float.NaN,val forecastMiles:Float=Float.NaN)
+data class ClumpMarker(val x:Float,val y:Float,val id:Int,val kind:Int)
+data class FrameStatus(val time:Float=0f,val fps:Float=0f,val ready:Boolean=false,val error:String?=null,val contactMph:Float=0f,val applied:ImpactSetup?=null,val energyDrift:Float=Float.NaN,val angularDrift:Float=Float.NaN,val replay:ReplayStatus=ReplayStatus(),val forecastMinutes:Float=Float.NaN,val forecastMiles:Float=Float.NaN,val clumpReport:String="",val markers:List<ClumpMarker> = emptyList())
 
 private class Simulation(context:Context, private val status:(FrameStatus)->Unit) {
     private val app=context.applicationContext
@@ -80,7 +83,8 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
     @Volatile var yaw=.08f
     @Volatile var pitch=.17f
     @Volatile var zoom=7.8f
-    @Volatile var view=0
+    @Volatile var view=16
+    @Volatile var clumpLabels=false
     @Volatile var thermal=0
     @Volatile var foreground=true
     @Volatile var setup=ImpactSetup()
@@ -151,7 +155,9 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
                         replayFirst=bounds[0];replayLast=bounds[1];nativeReplay=bounds[4]>0f
                         val history=ReplayStatus(bounds[0],bounds[1],bounds[3].toInt(),nativeReplay,bounds[5]>0f,replayDirection,replayProblem)
                         val forecast=if(t==0f&&!nativeReplay)Native.forecast(ptr) else floatArrayOf(Float.NaN,Float.NaN)
-                        main.post{status(FrameStatus(t,fps,true,refusal,mph,actual,energy,angular,history,forecast[0],forecast[1]))}
+                        val clumps=Native.clumpReport(ptr)
+                        val labels=if(clumpLabels){val raw=Native.clumpMarkers(ptr);(0 until raw.size/4).map { i->ClumpMarker(raw[4*i],raw[4*i+1],raw[4*i+2].toInt(),raw[4*i+3].toInt()) }}else emptyList()
+                        main.post{status(FrameStatus(t,fps,true,refusal,mph,actual,energy,angular,history,forecast[0],forecast[1],clumps,labels))}
                     }
                 }
                 handler.postDelayed(this,if(foreground) 8L else 250L)
@@ -310,7 +316,9 @@ class MainActivity:ComponentActivity(){
             MaterialTheme(colorScheme=darkColorScheme(primary=Accent,background=Background,surface=Field,onBackground=Ink,onSurface=Ink)){
                 var setup by remember{mutableStateOf(initial)}
                 var showControls by remember{mutableStateOf(true)}
-                var view by remember{mutableIntStateOf(0)}
+                var showClumps by remember{mutableStateOf(false)}
+                var labelsOn by remember{mutableStateOf(false)}
+                var view by remember{mutableIntStateOf(16)}
                 var dirty by remember{mutableStateOf(false)}
                 val runDirectory=remember{File(filesDir,"runs")}
                 val installedVersion=remember{packageManager.getPackageInfo(packageName,0).versionName ?: "Unknown version"}
@@ -353,6 +361,18 @@ class MainActivity:ComponentActivity(){
                 val picture:@Composable (Modifier)->Unit={mod->
                     Box(mod.background(Background)){
                         AndroidView(factory={VulkanView(it,sim)},modifier=Modifier.fillMaxSize())
+                        if(labelsOn&&frame.ready&&frame.applied==setup)BoxWithConstraints(Modifier.fillMaxSize()){
+                            val drawn=mutableListOf<ClumpMarker>()
+                            for(marker in frame.markers){
+                                if(drawn.none{ kotlin.math.abs(it.x-marker.x)<.18f&&kotlin.math.abs(it.y-marker.y)<.07f }){
+                                    drawn.add(marker)
+                                    val x=(maxWidth.value*marker.x-32f).coerceIn(4f,(maxWidth.value-110f).coerceAtLeast(4f)).dp
+                                    val y=(maxHeight.value*marker.y+9f).coerceIn(4f,(maxHeight.value-30f).coerceAtLeast(4f)).dp
+                                    Text(when(marker.kind){0->"EARTH";1->"THEIA";2->"MOON SEED?";4->"LARGEST";else->"CLUMP ${marker.id}"},
+                                        Modifier.offset(x=x,y=y).background(Color(0xC005070A)).padding(horizontal=4.dp,vertical=2.dp),color=Ink,fontSize=10.sp,fontWeight=FontWeight.Medium)
+                                }
+                            }
+                        }
                         Column(Modifier.align(Alignment.TopStart).padding(18.dp)){
                             Text("THEIA",fontSize=13.sp,fontWeight=FontWeight.Bold,letterSpacing=5.sp,color=Muted)
                             Text(if(frame.error!=null)if(frame.ready)"SIMULATION PAUSED" else "GPU unavailable" else if(frame.replay.active)"REPLAY" else if(playing)"LIVE IMPACT" else if(frame.time>0)"PAUSED" else "APPROACH",fontSize=25.sp,fontWeight=FontWeight.SemiBold,color=Ink)
@@ -384,6 +404,12 @@ class MainActivity:ComponentActivity(){
                             val a=if(frame.angularDrift.isFinite())"%.4f%%".format(frame.angularDrift) else "—"
                             Text("Energy drift (incl. radiation) $e · Angular drift $a",fontSize=12.sp,color=Ink)
                             Text("Tree estimate · — means the reference is near zero or unavailable",fontSize=10.sp,color=Muted)
+                        }
+                        if(frame.ready&&frame.applied==setup&&frame.clumpReport.isNotEmpty()&&!('\n' in frame.clumpReport))Text(frame.clumpReport,fontSize=11.sp,color=Muted)
+                        if(frame.ready&&frame.applied==setup&&'\n' in frame.clumpReport){
+                            TextButton(onClick={showClumps=!showClumps}){Text((if(showClumps)"Hide clumps" else "Clumps and orbits")+" · "+frame.clumpReport.substringBefore('\n'),fontSize=12.sp)}
+                            if(showClumps)Text(frame.clumpReport.substringAfter('\n',frame.clumpReport),fontSize=12.sp,color=Ink)
+                            FilterChip(selected=labelsOn,onClick={labelsOn=!labelsOn;sim.clumpLabels=labelsOn},label={Text("Clump labels",fontSize=11.sp)})
                         }
                         if(frame.replay.active){
                             Text("Replay · ${frame.replay.count} frames · "+when{frame.replay.direction>0->"Playing";frame.replay.direction<0->"Reverse";else->"Paused"},color=Ink,fontSize=14.sp,fontWeight=FontWeight.Medium)
@@ -421,14 +447,18 @@ class MainActivity:ComponentActivity(){
                         Text("View",color=Muted,fontSize=11.sp)
                         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(5.dp)){
                             listOf("Surface","Material","Speed","Heat band").forEachIndexed{i,name->
-                                FilterChip(selected=view==i,onClick={view=i;sim.view=i},label={Text(name,fontSize=11.sp)},modifier=Modifier.weight(1f))
+                                FilterChip(selected=(view and 7)==i,onClick={view=(view and 24) or i;sim.view=view},label={Text(name,fontSize=11.sp)},modifier=Modifier.weight(1f))
                             }
                         }
                         Row(horizontalArrangement=Arrangement.spacedBy(7.dp)){
-                            FilterChip(selected=view==4,onClick={view=4;sim.view=4},label={Text("Bare particles",fontSize=11.sp)})
-                            FilterChip(selected=view==5,onClick={view=5;sim.view=5},label={Text("Matter phase",fontSize=11.sp)})
+                            FilterChip(selected=(view and 7)==4,onClick={view=(view and 24) or 4;sim.view=view},label={Text("Bare particles",fontSize=11.sp)})
+                            FilterChip(selected=(view and 7)==5,onClick={view=(view and 24) or 5;sim.view=view},label={Text("Matter phase",fontSize=11.sp)})
                         }
-                        if(view==5)Text("Blue: solid · gold: melting · orange: liquid · violet: mixed vapor · cyan: gas · cream: supercritical · gray: unknown. Equilibrium estimate.",fontSize=11.sp,color=Muted)
+                        Row(horizontalArrangement=Arrangement.spacedBy(7.dp)){
+                            FilterChip(selected=(view and 8)!=0,onClick={view=view xor 8;sim.view=view},label={Text("Cut open",fontSize=11.sp)})
+                            FilterChip(selected=(view and 16)!=0,onClick={view=view xor 16;sim.view=view},label={Text("Shock fronts",fontSize=11.sp)})
+                        }
+                        if((view and 7)==5)Text("Blue: solid · gold: melting · orange: liquid · violet: mixed vapor · cyan: gas · cream: supercritical · gray: unknown. Equilibrium estimate.",fontSize=11.sp,color=Muted)
                         if(!playing&&frame.time==0f&&!dirty&&!runBusy&&!frame.replay.active){
                             Text("Approach presets",fontSize=14.sp,fontWeight=FontWeight.Medium,color=Ink)
                             listOf("Moon-forming candidate" to ImpactSetup(setup.count,45f,1.08f,.12f,.31f,setup.seed,0f),

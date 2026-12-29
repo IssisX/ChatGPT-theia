@@ -26,8 +26,8 @@ namespace {
 void check(VkResult r,const char* what){if(r!=VK_SUCCESS)throw std::runtime_error(std::string(what)+" ("+std::to_string(r)+")");}
 struct Buffer { VkBuffer b=VK_NULL_HANDLE; VkDeviceMemory mem=VK_NULL_HANDLE; void* map=nullptr; };
 struct SimPush { uint32_t count,stage; float dt,h,soft,cooling,spare,spare2; };
-struct DrawPush { float yaw,pitch,zoom,aspect, size,view,replayBlend,unused; };
-static_assert(sizeof(SimPush)==32&&sizeof(DrawPush)==32);
+struct DrawPush { float yaw,pitch,zoom,aspect, size,view,replayBlend,surface, shownTime=0,replay=0,reserved0=0,reserved1=0; };
+static_assert(sizeof(SimPush)==32&&sizeof(DrawPush)==48);
 class Engine {
 public:
     AAssetManager* assets;
@@ -103,9 +103,10 @@ public:
     float escapedEnergy=0,lastRadiated=0,lastCoolingLimited=0;
     bool depthReady=false, running=false, swapDirty=false;
     std::string error;
-    impact::ReplayRing replay;
+    impact::ReplayRing replay{96u*1024u*1024u,512,true};
     bool replaying=false,replayPairDistinct=false;
     float replayTime=0,replayBlend=0,lastCapture=-1;
+    DrawPush lastPicture{};
     Buffer replayA{},replayB{};
     std::shared_ptr<const impact::ReplayFrame> aFrame,bFrame;
     explicit Engine(AAssetManager* a):assets(a){}
@@ -195,7 +196,7 @@ public:
         VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2};VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pi.maxSets=1;pi.poolSizeCount=1;pi.pPoolSizes=&ps;
         check(vkCreateDescriptorPool(device,&pi,nullptr,&setPool),"descriptor pool");VkDescriptorSetAllocateInfo sa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};sa.descriptorPool=setPool;sa.descriptorSetCount=1;sa.pSetLayouts=&setLayout;
         check(vkAllocateDescriptorSets(device,&sa,&set),"descriptor set");
-        VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_VERTEX_BIT,0,32};VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pl.setLayoutCount=1;pl.pSetLayouts=&setLayout;pl.pushConstantRangeCount=1;pl.pPushConstantRanges=&push;
+        VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_VERTEX_BIT,0,sizeof(DrawPush)};VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pl.setLayoutCount=1;pl.pSetLayouts=&setLayout;pl.pushConstantRangeCount=1;pl.pPushConstantRanges=&push;
         check(vkCreatePipelineLayout(device,&pl,nullptr,&layout),"pipeline layout");
         createPreviewGpu();
         reset(params);
@@ -218,6 +219,19 @@ public:
         std::array<uint64_t,impact::GpuTiming::capacity> ticks{};
         if(vkGetQueryPoolResults(device,timestampPool,0,timingCount,timingCount*sizeof(uint64_t),ticks.data(),sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS)
             gpuTiming.collect(std::span<const uint64_t>(ticks.data(),timingCount),std::span<const uint32_t>(timingLabels.data(),timingCount-1),timestampBits,timestampNs,solving);
+    }
+    std::string clumpReport() const {
+        auto found=replay.latestAnalysis(replaying?replayTime:time);
+        return found?impact::describeClumps(*found):"Clump analysis pending.";
+    }
+    std::vector<float> clumpMarkers() const {
+        const float shown=replaying?replayTime:time;auto found=replay.latestAnalysis(shown);if(!found)return {};
+        const auto* a=static_cast<const impact::Particle*>(replaying?replayA.map:particles.map);
+        const auto* b=static_cast<const impact::Particle*>(replaying&&replayPairDistinct?replayB.map:nullptr);
+        if(!a)return {};
+        const auto& pc=lastPicture;const impact::ClumpCamera camera{pc.yaw,pc.pitch,pc.zoom,pc.aspect,pc.size*1.25f,(uint32_t(pc.view)&8u)!=0,pc.surface>.5f};
+        auto markers=impact::projectClumpMarkers(*found,std::span<const impact::Particle>(a,params.count),b?std::span<const impact::Particle>(b,params.count):std::span<const impact::Particle>{},replayBlend,shown,camera);
+        std::vector<float> out;for(const auto& m:markers)out.insert(out.end(),{m.x,m.y,float(m.id),float(m.kind)});return out;
     }
     std::string diagnostic() const {
         std::ostringstream out;out<<std::fixed<<std::setprecision(3);
@@ -631,7 +645,7 @@ public:
             if(thermal<3||(frameSerial&1u)==0u){scalableStep();updatedSpatial=true;}
         }
         imageBarrier(images[i],VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_2_NONE,0,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        const bool smooth=view==0&&surfaceComposite;
+        const bool smooth=(view&7)==0&&surfaceComposite;
         constexpr auto D=VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
         constexpr auto F=VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,C=VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         imageBarrier(depth,VK_IMAGE_ASPECT_DEPTH_BIT,depthReady?(depthRead?VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL):VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
@@ -642,8 +656,9 @@ public:
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};ri.renderArea={{0,0},extent};ri.layerCount=1;ri.colorAttachmentCount=1;ri.pColorAttachments=&color;ri.pDepthAttachment=&dep;cmdBeginRendering(cmd,&ri);
         VkViewport vp{0,0,float(extent.width),float(extent.height),0,1};VkRect2D rect{{0,0},extent};vkCmdSetViewport(cmd,0,1,&vp);vkCmdSetScissor(cmd,0,1,&rect);
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,smooth?surfaceParticles:graphics);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&set,0,nullptr);
-        DrawPush dp{yaw,pitch,zoom,float(extent.width)/float(extent.height),.8f*h,float(view),replaying?replayBlend:0.f,smooth?1.f:0.f};
-        vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_VERTEX_BIT,0,32,&dp);vkCmdDraw(cmd,6,params.count,0,0);cmdEndRendering(cmd);
+        DrawPush dp{yaw,pitch,zoom,float(extent.width)/float(extent.height),.8f*h,float(view),replaying?replayBlend:0.f,smooth?1.f:0.f,replaying?replayTime:time,replaying?1.f:0.f};
+        lastPicture=dp;
+        vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_VERTEX_BIT,0,sizeof(dp),&dp);vkCmdDraw(cmd,6,params.count,0,0);cmdEndRendering(cmd);
         if(smooth){
             imageBarrier(surfaceColor,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,C,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,F,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
             imageBarrier(depth,VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,D,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,F,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -692,6 +707,13 @@ extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_frame(JNIEnv
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_issisx_theiadot_Native_frameError(JNIEnv* env,jobject,jlong p){auto* e=get(p);auto& error=e->error;return e->replaying||error.empty()?nullptr:env->NewStringUTF(error.c_str());}
 
+extern "C" JNIEXPORT jfloatArray JNICALL Java_com_issisx_theiadot_Native_clumpMarkers(JNIEnv* env,jobject,jlong p){
+    try{auto data=get(p)->clumpMarkers();auto a=env->NewFloatArray(jsize(data.size()));if(a&&!data.empty())env->SetFloatArrayRegion(a,0,jsize(data.size()),data.data());return a;}
+    catch(const std::exception&){return env->NewFloatArray(0);}
+}
+extern "C" JNIEXPORT jstring JNICALL Java_com_issisx_theiadot_Native_clumpReport(JNIEnv* env,jobject,jlong p){
+    try {auto s=get(p)->clumpReport();return env->NewStringUTF(s.c_str());}catch(const std::exception&){return env->NewStringUTF("Clump analysis unavailable.");}
+}
 extern "C" JNIEXPORT jstring JNICALL Java_com_issisx_theiadot_Native_diagnosticReport(JNIEnv* env,jobject,jlong p){
     try {auto s=get(p)->diagnostic();return env->NewStringUTF(s.c_str());}catch(const std::exception& e){fail(env,e);return nullptr;}
 }

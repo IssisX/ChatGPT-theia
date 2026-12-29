@@ -23,7 +23,7 @@ jobs:
       - name: Exact bounded recording and branching
         if: github.ref_name != 'matter-phase'
         run: |
-          g++ -std=c++20 -O2 -pthread -Iapp/src/main/cpp native-tests/replay_ring_test.cpp app/src/main/cpp/replay_ring.cpp -lz -o /tmp/replay-ring
+          g++ -std=c++20 -O2 -pthread -Iapp/src/main/cpp native-tests/replay_ring_test.cpp app/src/main/cpp/replay_ring.cpp app/src/main/cpp/clump_analysis.cpp app/src/main/cpp/gravity_tree.cpp app/src/main/cpp/physics.cpp -lz -o /tmp/replay-ring
           /tmp/replay-ring
       - name: Verify source phase curves and saved view
         if: github.ref_name == 'matter-phase'
@@ -57,5 +57,7 @@ jobs:
             particle-surface.ppm
             approach-forecast.ppm
             matter-phase.ppm
+            cut-open-surface.ppm
+            cut-open-phase.ppm
           if-no-files-found: error
           retention-days: 3

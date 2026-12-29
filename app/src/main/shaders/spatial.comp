@@ -58,6 +58,16 @@ float grad(float r,float h){
     return f/(PI*h*h*h*h);
 }
 bool badVec(vec3 v){return any(isnan(v))||any(isinf(v));}
+void markShock(uint target,float when,float previousHalf){
+    float impulse=.5*stepData.y*hydro[target].w;
+    // Mark only heat resolved above float rounding; no temperature or
+    // pre-scripted impact threshold. Viscous dissipation is nonnegative.
+    if(impulse>4.*1.1920929e-7*max(abs(p[target].vel.w),1e-10)){
+        float combined=impulse;
+        if(previousHalf>=0.&&p[target].lastShockTime==previousHalf)combined+=p[target].shockHeat;
+        p[target].lastShockTime=when;p[target].shockHeat=combined;
+    }
+}
 void main(){
     uint i=gl_GlobalInvocationID.x,lane=gl_LocalInvocationID.x,g=gl_WorkGroupID.x;
     if(pc.stage==0u){
@@ -185,7 +195,7 @@ void main(){
         if(control.x!=0u)return;
         vec3 metric=vec3(0);
         if(i<pc.n){
-            uint target=b[i].y;vec3 x=p[target].pos.xyz,accel=result[target].xyz;float heat=0.,h=stepData.z,reach=2.*h;
+            uint target=b[i].y;vec3 x=p[target].pos.xyz,accel=result[target].xyz;float heat=0.,viscousHeat=0.,h=stepData.z,reach=2.*h;
             float rhoi=p[target].therm.x,pi=p[target].therm.y;
             ivec3 from=ivec3(cellAt(x-vec3(reach))),to=ivec3(cellAt(x+vec3(reach)));
             for(int z=from.z;z<=to.z;z++)for(int y=from.y;y<=to.y;y++)for(int xx=from.x;xx<=to.x;xx++){
@@ -205,11 +215,12 @@ void main(){
                     // Symmetric pressure force, compatible density-energy
                     // work; viscous dissipation heats rather than vanishes.
                     heat+=p[j].pos.w*(selfP+.5*vis)*dot(dv,g);
+                    viscousHeat+=p[j].pos.w*.5*vis*dot(dv,g);
                 }
             }
-            if(badVec(accel)||isnan(heat)||isinf(heat)||badVec(p[target].vel.xyz))atomicOr(status.x,8u);
+            if(badVec(accel)||isnan(heat)||isinf(heat)||!eosFinite(viscousHeat)||badVec(p[target].vel.xyz))atomicOr(status.x,8u);
             else {metric=vec3(length(accel),length(p[target].vel.xyz)+hydro[target].x,0.);if(badVec(metric))atomicOr(status.x,8u);}
-            result[target]=vec4(accel,heat);
+            result[target]=vec4(accel,heat);hydro[target].w=max(viscousHeat,0.);
         }
         maxs[lane]=metric;barrier();
         for(uint s=32u;s>0u;s>>=1u){if(lane<s)maxs[lane]=max(maxs[lane],maxs[lane+s]);barrier();}
@@ -228,6 +239,7 @@ void main(){
         p[i].vel.xyz+=result[i].xyz*(.5*stepData.y);
         p[i].vel.w+=result[i].w*(.5*stepData.y);
         p[i].pos.xyz+=p[i].vel.xyz*stepData.y;
+        markShock(i,stepData.x+.5*stepData.y,-1.);
         if(badVec(p[i].pos.xyz)||badVec(p[i].vel.xyz)||!eosFinite(p[i].vel.w)||p[i].vel.w<0.)atomicOr(status.x,16u);
     }else if(pc.stage==19u){
         if(i>=pc.n||control.x!=0u)return;
@@ -236,6 +248,7 @@ void main(){
         EosSample mat=eosRhoEnergy(uint(p[i].therm.w),p[i].therm.x,p[i].vel.w);
         if(badVec(p[i].vel.xyz)||!mat.valid||!eosFinite(mat.pressure)||!eosFinite(mat.temperature))atomicOr(status.x,32u);
         else p[i].therm.yz=vec2(mat.pressure,mat.temperature);
+        markShock(i,stepData.x+stepData.y,stepData.x+.5*stepData.y);
         hydro[i].w=0.;result[i].w=0.; // no radiation until the exposure pass
     }else if(pc.stage==20u){
         if(i==0u){stepData.y=0.;stepData.z=pc.h;stepData.w=0.;control=uvec4(0);if(stepData.x==0.)radiation=vec4(0);}

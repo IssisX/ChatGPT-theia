@@ -4,7 +4,7 @@
 #include <algorithm>
 
 namespace impact {
-ReplayRing::ReplayRing(size_t budget,size_t maxFrames):budget_(budget),maxFrames_(maxFrames){
+ReplayRing::ReplayRing(size_t budget,size_t maxFrames,bool clumpAnalysis):budget_(budget),maxFrames_(maxFrames),analyze_(clumpAnalysis){
     if(!budget_||!maxFrames_)throw std::invalid_argument("Replay budget must be positive");
     worker_=std::thread(&ReplayRing::compressLoop,this);
 }
@@ -17,7 +17,8 @@ bool ReplayRing::record(const SnapshotInfo& info,std::span<const Particle> parti
        !std::isfinite(info.time)||info.time<0)return false;
     std::lock_guard lock(mutex_);
     if(stopping_||failed_||busy_||pending_||(!frames_.empty()&&info.time<=frames_.back()->info.time))return false;
-    try{pending_=std::make_unique<Work>(Work{epoch_,info,{particles.begin(),particles.end()}});}
+    bool analyzeNow=analyze_&&(lastAnalysisAttempt_<0||info.time-lastAnalysisAttempt_>=.20f);
+    try{pending_=std::make_unique<Work>(Work{epoch_,info,{particles.begin(),particles.end()},analyzeNow});if(analyzeNow)lastAnalysisAttempt_=info.time;}
     catch(const std::bad_alloc&){failed_=true;return false;}
     cv_.notify_all();return true;
 }
@@ -36,16 +37,20 @@ void ReplayRing::compressLoop(){
             uLongf packed=compressBound(size);frame->compressed.resize(packed);
             if(compress2(frame->compressed.data(),&packed,raw,size,Z_BEST_SPEED)!=Z_OK)throw std::runtime_error("Replay compression failed");
             frame->compressed.resize(packed);frame->compressed.shrink_to_fit();
+            // Reuse the exact compressor input; never read or write live GPU
+            // state from this worker. An analysis failure cannot lose a frame.
+            if(work->analyze)try{frame->analysis=std::make_shared<ClumpReport>(analyzeClumps(work->particles,work->info.time,.20f*work->info.h));}catch(const std::exception&){}
+            if(frame->storedBytes()>budget_)frame->analysis.reset();
         }catch(...){frame.reset();}
         {
             std::lock_guard lock(mutex_);
             if(!stopping_&&work->epoch==epoch_){
                 if(!frame||frame->compressed.capacity()>budget_)failed_=true;
                 else if(frames_.empty()||frame->info.time>frames_.back()->info.time){
-                    bytes_+=frame->compressed.capacity();
+                    bytes_+=frame->storedBytes();
                     frames_.push_back(std::move(frame));
                     while(bytes_>budget_||frames_.size()>maxFrames_){
-                        bytes_-=frames_.front()->compressed.capacity();frames_.pop_front();
+                        bytes_-=frames_.front()->storedBytes();frames_.pop_front();
                     }
                 }
             }
@@ -55,11 +60,12 @@ void ReplayRing::compressLoop(){
     }
 }
 void ReplayRing::reset(){
-    std::lock_guard lock(mutex_);++epoch_;pending_.reset();frames_.clear();bytes_=0;failed_=false;cv_.notify_all();
+    std::lock_guard lock(mutex_);++epoch_;pending_.reset();frames_.clear();bytes_=0;failed_=false;lastAnalysisAttempt_=-1;cv_.notify_all();
 }
 void ReplayRing::truncateAfter(float time){
     std::lock_guard lock(mutex_);++epoch_;pending_.reset();
-    while(!frames_.empty()&&frames_.back()->info.time>time){bytes_-=frames_.back()->compressed.capacity();frames_.pop_back();}
+    while(!frames_.empty()&&frames_.back()->info.time>time){bytes_-=frames_.back()->storedBytes();frames_.pop_back();}
+    lastAnalysisAttempt_=-1;for(auto it=frames_.rbegin();it!=frames_.rend();++it)if((*it)->analysis){lastAnalysisAttempt_=(*it)->info.time;break;}
     cv_.notify_all();
 }
 ReplayRange ReplayRing::range() const {
@@ -75,6 +81,11 @@ ReplayBracket ReplayRing::bracket(float time) const{
     if(hi==frames_.end())return {frames_.back(),frames_.back(),0};
     if((*hi)->info.time==time)return {*hi,*hi,0};
     auto lo=std::prev(hi);return {*lo,*hi,std::clamp((time-(*lo)->info.time)/((*hi)->info.time-(*lo)->info.time),0.f,1.f)};
+}
+std::shared_ptr<const ClumpReport> ReplayRing::latestAnalysis(float time) const {
+    std::lock_guard lock(mutex_);if(!std::isfinite(time))return {};
+    for(auto it=frames_.rbegin();it!=frames_.rend();++it)if((*it)->info.time<=time&&(*it)->analysis)return (*it)->analysis;
+    return {};
 }
 bool ReplayRing::waitIdle(){
     std::unique_lock lock(mutex_);cv_.wait(lock,[&]{return !busy_&&!pending_;});return !failed_;

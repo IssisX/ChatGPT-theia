@@ -103,7 +103,7 @@ int main(int argc,char** argv){
         for(uint32_t i=0;i<2;i++){writes[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;writes[i].dstSet=set;writes[i].dstBinding=i;writes[i].descriptorCount=1;writes[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;writes[i].pBufferInfo=&infos[i];}
         vkUpdateDescriptorSets(device,2,writes,0,nullptr);
     };
-    VkPushConstantRange pc{VK_SHADER_STAGE_VERTEX_BIT,0,32};VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};li.setLayoutCount=1;li.pSetLayouts=&ds;li.pushConstantRangeCount=1;li.pPushConstantRanges=&pc;VkPipelineLayout layout{};check(vkCreatePipelineLayout(device,&li,nullptr,&layout));
+    VkPushConstantRange pc{VK_SHADER_STAGE_VERTEX_BIT,0,48};VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};li.setLayoutCount=1;li.pSetLayouts=&ds;li.pushConstantRangeCount=1;li.pPushConstantRanges=&pc;VkPipelineLayout layout{};check(vkCreatePipelineLayout(device,&li,nullptr,&layout));
     VkDescriptorSetLayoutBinding sampled[2]={{0,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},{1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr}};
     sl.pBindings=sampled;VkDescriptorSetLayout surfaceLayout{};check(vkCreateDescriptorSetLayout(device,&sl,nullptr,&surfaceLayout));
     VkDescriptorPoolSize samples{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2};pd.pPoolSizes=&samples;VkDescriptorPool surfacePool{};check(vkCreateDescriptorPool(device,&pd,nullptr,&surfacePool));
@@ -112,7 +112,7 @@ int main(int argc,char** argv){
     VkDescriptorImageInfo infos[2]={{sampler,matter.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},{sampler,depth.view,VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}};VkWriteDescriptorSet writes[2]{};
     for(uint32_t i=0;i<2;i++){writes[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;writes[i].dstSet=surfaceSet;writes[i].dstBinding=i;writes[i].descriptorCount=1;writes[i].descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;writes[i].pImageInfo=&infos[i];}
     vkUpdateDescriptorSets(device,2,writes,0,nullptr);
-    pc.stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT;li.pSetLayouts=&surfaceLayout;VkPipelineLayout surfacePL{};check(vkCreatePipelineLayout(device,&li,nullptr,&surfacePL));
+    pc.stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT;pc.size=32;li.pSetLayouts=&surfaceLayout;VkPipelineLayout surfacePL{};check(vkCreatePipelineLayout(device,&li,nullptr,&surfacePL));
     VkDescriptorSetLayoutBinding guideBinding{0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr};
     sl.bindingCount=1;sl.pBindings=&guideBinding;VkDescriptorSetLayout guideLayout{};check(vkCreateDescriptorSetLayout(device,&sl,nullptr,&guideLayout));
     VkDescriptorPoolSize guideSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1};pd.pPoolSizes=&guideSize;VkDescriptorPool guidePool{};check(vkCreateDescriptorPool(device,&pd,nullptr,&guidePool));
@@ -148,7 +148,8 @@ int main(int argc,char** argv){
     bool depthReady=false, depthRead=false, matterReady=false;
     constexpr auto DS=VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
     constexpr auto FS=VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, CA=VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-    auto render=[&](float factor,bool live,bool smooth=false,uint32_t count=1,float zoom=3.f,float radius=.2f,int view=0,const char* name=nullptr,uint32_t guideCount=0){
+    uint32_t lastFound=0;
+    auto render=[&](float factor,bool live,bool smooth=false,uint32_t count=1,float zoom=3.f,float radius=.2f,int view=0,const char* name=nullptr,uint32_t guideCount=0,float shownTime=0.f){
         bind(first.buffer,live?first.buffer:second.buffer);
         check(vkResetCommandBuffer(cmd,0));VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};check(vkBeginCommandBuffer(cmd,&begin));
         VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};host.srcStageMask=VK_PIPELINE_STAGE_2_HOST_BIT;host.srcAccessMask=VK_ACCESS_2_HOST_WRITE_BIT;host.dstStageMask=VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;host.dstAccessMask=VK_ACCESS_2_SHADER_READ_BIT;
@@ -160,7 +161,7 @@ int main(int argc,char** argv){
         VkRenderingAttachmentInfo depa{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};depa.imageView=depth.view;depa.imageLayout=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;depa.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;depa.storeOp=smooth?VK_ATTACHMENT_STORE_OP_STORE:VK_ATTACHMENT_STORE_OP_DONT_CARE;depa.clearValue.depthStencil={1.f,0};
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};ri.renderArea=rect;ri.layerCount=1;ri.colorAttachmentCount=1;ri.pColorAttachments=&color;ri.pDepthAttachment=&depa;vkCmdBeginRendering(cmd,&ri);
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,smooth?particles:pipe);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&set,0,nullptr);
-        const float push[8]={0,0,zoom,1,radius,float(view),factor,smooth?1.f:0.f};vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_VERTEX_BIT,0,32,push);vkCmdDraw(cmd,6,count,0,0);vkCmdEndRendering(cmd);
+        const float push[12]={0,0,zoom,1,radius,float(view),factor,smooth?1.f:0.f,shownTime,live?0.f:1.f,0,0};vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_VERTEX_BIT,0,48,push);vkCmdDraw(cmd,6,count,0,0);vkCmdEndRendering(cmd);
         if(smooth){
             transition(matter.im,matter.aspect,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,CA,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,FS,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
             transition(depth.im,depth.aspect,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,DS,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,FS,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);matterReady=depthRead=true;
@@ -179,7 +180,7 @@ int main(int argc,char** argv){
         check(vkEndCommandBuffer(cmd));VkSubmitInfo s{VK_STRUCTURE_TYPE_SUBMIT_INFO};s.commandBufferCount=1;s.pCommandBuffers=&cmd;check(vkQueueSubmit(queue,1,&s,VK_NULL_HANDLE));check(vkQueueWaitIdle(queue));
         const auto* p=static_cast<const uint8_t*>(readback.data);double sum=0;uint32_t found=0;
         for(uint32_t y=0;y<H;y++)for(uint32_t x=0;x<W;x++){const auto* q=p+4*(y*W+x);if(q[0]+q[1]+q[2]>10){sum+=x;++found;}}
-        assert(found>100);
+        assert(found>100);lastFound=found;
         if(name){std::ofstream out(name,std::ios::binary);out<<"P6\n"<<W<<" "<<H<<"\n255\n";for(uint32_t i=0;i<W*H;i++)out.write(reinterpret_cast<const char*>(p+4*i),3);assert(out);}
         return sum/found;
     };
@@ -242,6 +243,28 @@ int main(int argc,char** argv){
     std::memcpy(first.data,scene.particles.data(),N*sizeof(Particle));
     render(0,true,false,N,7.8f,.8f*.1f,5,"matter-phase.ppm");
     std::cout<<"PASS source-curve phase colors for 11 physically tabulated states\n";
+    // Cut plane through the center: remove wholly foreground samples,
+    // retain the back sample, and clip a sphere that intersects the plane.
+    Particle front{},back{};front.pos={-.8f,0,.55f,1};front.therm={.2f,.1f,300,0};back=front;back.pos={.8f,0,-.55f,1};
+    std::array<Particle,2> pair{front,back};std::memcpy(first.data,pair.data(),sizeof(pair));
+    double fullCenter=render(0,true,false,2,3,.2f,1),cutCenter=render(0,true,false,2,3,.2f,9);
+    assert(cutCenter>fullCenter+45&&cutCenter>290);
+    front.pos={0,0,.15f,1};std::memcpy(first.data,&front,sizeof(front));render(0,true,false,1,3,.2f,1);auto fullArea=lastFound;
+    render(0,true,false,1,3,.2f,9);assert(lastFound<.85*fullArea&&lastFound>.45*fullArea);
+    // A future shock at the later endpoint must not appear in an earlier
+    // interpolated frame, even when rewinding. The actual timestamp lights
+    // up the very same particle only after the recorded impulse occurs.
+    Particle cold{};cold.pos.w=1;cold.therm={.2f,.1f,300,0};Particle hit=cold;hit.lastShockTime=1.02f;hit.shockHeat=.002f;
+    std::memcpy(first.data,&cold,sizeof(cold));std::memcpy(second.data,&hit,sizeof(hit));
+    auto centerSum=[&]{auto q=pixels+4*(H/2*W+W/2);return int(q[0])+int(q[1])+int(q[2]);};
+    render(.5f,false,false,1,3,.2f,20,nullptr,0,1.0f);auto beforeShock=centerSum();
+    render(1.f,false,false,1,3,.2f,20,nullptr,0,1.02f);auto atShock=centerSum();assert(atShock>beforeShock+80);
+    render(.5f,false,false,1,3,.2f,20,nullptr,0,1.0f);assert(centerSum()==beforeShock);
+    render(1.f,false,false,1,3,.2f,20,nullptr,0,1.10f);assert(centerSum()==beforeShock);
+    std::cout<<"PASS cut plane, partial sphere section and replay shock chronology\n";
+    std::memcpy(first.data,scene.particles.data(),N*sizeof(Particle));
+    render(0,true,true,N,7.8f,.8f*.1f,8,"cut-open-surface.ppm");
+    render(0,true,false,N,7.8f,.8f*.1f,13,"cut-open-phase.ppm");
     vkDestroyPipeline(device,guides,nullptr);vkDestroyShaderModule(device,gv,nullptr);vkDestroyShaderModule(device,gf,nullptr);vkDestroyPipelineLayout(device,guidePL,nullptr);vkDestroyDescriptorPool(device,guidePool,nullptr);vkDestroyDescriptorSetLayout(device,guideLayout,nullptr);
     std::cout<<"PASS surface reconstruction and exact replay with real staged ANEOS particles\n";
     vkDestroyPipeline(device,particles,nullptr);vkDestroyPipeline(device,composite,nullptr);vkDestroyShaderModule(device,sv,nullptr);vkDestroyShaderModule(device,sf,nullptr);

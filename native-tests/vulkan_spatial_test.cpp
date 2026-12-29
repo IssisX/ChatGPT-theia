@@ -32,6 +32,7 @@ struct Buf {VkBuffer buffer{};VkDeviceMemory memory{};void* data{};};
 int main(int argc,char** argv){
     if(argc!=3&&argc!=4) return 2;
     const bool continuity=argc==4&&std::string(argv[3])=="continuity";
+    const bool shock=argc==4&&std::string(argv[3])=="shock";
     const bool cooling=argc==4&&std::string(argv[3])=="cooling";
     const bool prefix=argc==4&&std::string(argv[3])=="prefix";
     const char* layers[]={"VK_LAYER_KHRONOS_validation"};
@@ -211,6 +212,33 @@ int main(int argc,char** argv){
         }
         if(query)vkDestroyQueryPool(device,query,nullptr);else std::cout<<"Timestamp unavailable on this device\n";
         std::cout<<"PASS exact parallel radix prefixes, including uneven chunks and full 250k capacity\n";
+    }else if(shock){
+        params.count=4097;params.seed=51;
+        auto scene=impact::profileScene(params,eos,impact::hydrostaticPlanet(eos,1,params.core),impact::hydrostaticPlanet(eos,params.massRatio,params.core)).particles;
+        // Build a genuinely converging, initially irrotational velocity
+        // field from each body's actual local particle coordinates.
+        for(auto& p:scene){p.vel.x=-3*p.home.x;p.vel.y=-3*p.home.y;p.vel.z=-3*p.home.z;}
+        float h=std::cbrt(4.19f/params.count)*1.3f;run(scene,h,false,true);
+        const auto* out=static_cast<const impact::Particle*>(buffers[0].data);const auto* state=static_cast<const Global*>(buffers[6].data);
+        uint32_t marked=0;double impulses=0;
+        for(uint32_t i=0;i<scene.size();i++){
+            assert(std::isfinite(out[i].shockHeat)&&out[i].shockHeat>=0);
+            if(out[i].shockHeat>0){assert(out[i].lastShockTime>0&&out[i].lastShockTime<=state->stepData[0]);++marked;impulses+=out[i].shockHeat*out[i].pos.w;}
+            else assert(out[i].lastShockTime==-1);
+        }
+        assert(marked>scene.size()/2&&impulses>0);std::cout<<"Resolved dissipative impulse: "<<marked<<" samples, "<<impulses<<" code energy\n";
+        // Exact save/reopen preserves chronological impulse values, not a
+        // freshly synthesized visual effect.
+        impact::SnapshotInfo info;info.params=params;info.time=state->stepData[0];info.h=h;info.contactMph=20000;
+        auto file=std::filesystem::temp_directory_path()/("theia-shock-"+std::to_string(getpid())+".theia");
+        impact::saveSnapshot(file,info,std::span<const impact::Particle>(out,scene.size()));auto opened=impact::loadSnapshot(file);std::filesystem::remove(file);
+        assert(std::memcmp(out,opened.particles.data(),scene.size()*sizeof(scene[0]))==0);
+        // A hot but spatially isolated set has no pairwise compression or
+        // viscosity. Heat alone must never be mistaken for a shock.
+        scene.assign(256,{});h=.04f;const float m=1e-6f,rho=m/(3.14159265f*h*h*h);auto gas=eos.rhoTemperature(impact::Material::Rock,rho,10000.f);assert(gas.inRange);
+        for(uint32_t i=0;i<scene.size();i++){auto& p=scene[i];p.pos={float(i%8),float((i/8)%8),float(i/64),m};p.vel.w=gas.u;p.therm={rho,gas.pressure,gas.temperature,0};}
+        run(scene,h,false,true);for(uint32_t i=0;i<scene.size();i++)assert(out[i].shockHeat==0&&out[i].lastShockTime==-1);
+        std::cout<<"PASS measured viscosity heating markers, no false shock in isolated hot matter\n";
     }else if(cooling){
         params.count=4097;params.seed=37;
         auto scene=impact::profileScene(params,eos,impact::hydrostaticPlanet(eos,1,params.core),impact::hydrostaticPlanet(eos,params.massRatio,params.core)).particles;

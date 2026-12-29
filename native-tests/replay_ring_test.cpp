@@ -25,5 +25,14 @@ int main(){
     assert(ring.record(info,particles));ring.reset();assert(ring.waitIdle()&&ring.range().count==0);
     // A new run cannot receive a late compression result from the old run.
     info.time=0;assert(ring.record(info,particles));assert(ring.waitIdle()&&ring.range().count==1&&ring.range().last==0);
+    // The same bounded compressor also analyzes immutable frames, never
+    // forcing membership into solver bytes or returning future results.
+    ReplayRing analyzed(20u*1024u*1024u,8,true);info.params.count=256;info.h=.1f;info.time=0;
+    particles.resize(256);for(auto& a:particles){a.vel={0,0,0,.02f};a.therm={.14f,.01f,1800,0};a.home.w=0;a.pos.w=.001f;}
+    for(uint32_t i=0;i<256;i++){particles[i].pos.x=.03f*float(i%8);particles[i].pos.y=.03f*float(i/8%8);particles[i].pos.z=.03f*float(i/64);}
+    assert(analyzed.record(info,particles)&&analyzed.waitIdle());auto a=analyzed.latestAnalysis(0);assert(a&&a->clumps.size()==1&&a->membership.size()==256);
+    info.time=.21f;assert(analyzed.record(info,particles)&&analyzed.waitIdle());assert(analyzed.latestAnalysis(.1f)==a&&analyzed.latestAnalysis(.21f)->time==.21f);
+    analyzed.truncateAfter(0);assert(analyzed.latestAnalysis(1.f)==a);analyzed.reset();assert(!analyzed.latestAnalysis(1.f));
+    std::cout<<"PASS analysis is timestamped, bounded and cleared on branch/reset\n";
     std::cout<<"PASS 250k exact compressed replay, interpolation brackets, ring bounds, corruption, truncation and reset isolation\n";
 }

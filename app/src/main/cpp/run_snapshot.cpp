@@ -24,7 +24,7 @@ void validate(const SnapshotInfo& i){
     const auto& p=i.params;
     if(p.count<256||p.count>250000||!within(p.angle,0,89)||!within(p.speed,.1,3)||!within(p.massRatio,.01,1)||
        !within(p.core,0,.85)||!within(p.spin,-.6,.6)||!within(i.time,0,1e7)||!within(i.h,1e-4,2)||
-       !within(i.contactMph,1,1e6)||!std::isfinite(i.yaw)||!within(i.pitch,-1.45,1.45)||!within(i.zoom,1.8,35)||i.view>5)
+       !within(i.contactMph,1,1e6)||!std::isfinite(i.yaw)||!within(i.pitch,-1.45,1.45)||!within(i.zoom,1.8,35)||(i.view&7u)>5u||(i.view&~31u)!=0u)
         throw std::runtime_error("Saved run contains invalid settings");
     for(size_t k=0;k<4;k++)if(!std::isfinite(i.baseline[k])||!std::isfinite(i.diagnostics[k])||!std::isfinite(i.diagnosticMeta[k]))
         throw std::runtime_error("Saved run contains invalid conservation data");
@@ -39,7 +39,7 @@ void validateParticles(const SnapshotInfo& i,std::span<const Particle> particles
         auto lanes=std::bit_cast<std::array<float,16>>(LegacyParticle{p.pos,p.vel,p.therm,p.home});
         if(std::any_of(lanes.begin(),lanes.end(),[](float x){return !std::isfinite(x);})||
            p.pos.w<=0||p.vel.w<0||p.therm.x<=0||p.therm.y<0||p.therm.z<=0||
-           !std::isfinite(p.coolingResidual)||p.coolingResidual<0||!within(p.lastShockTime,-1,1e7)||!std::isfinite(p.shockHeat)||p.shockHeat<0||
+           !std::isfinite(p.coolingResidual)||p.coolingResidual<0||!within(p.lastShockTime,-1,i.time)||!std::isfinite(p.shockHeat)||p.shockHeat<0||
            (p.therm.w!=0&&p.therm.w!=1)||(p.home.w!=0&&p.home.w!=1))
             throw std::runtime_error("Saved run contains invalid particle state");
         mass+=p.pos.w;if(p.home.w==0)earth+=p.pos.w;if(p.therm.w==1)core+=p.pos.w;

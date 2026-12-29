@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(theia LANGUAGES CXX)
-add_library(theia SHARED physics.cpp engine.cpp planet_profile.cpp profile_scene.cpp orbit_preview.cpp run_snapshot.cpp replay_ring.cpp)
+add_library(theia SHARED physics.cpp engine.cpp planet_profile.cpp profile_scene.cpp orbit_preview.cpp run_snapshot.cpp replay_ring.cpp clump_analysis.cpp gravity_tree.cpp)
 target_compile_features(theia PRIVATE cxx_std_20)
 target_compile_options(theia PRIVATE -Wall -Wextra)
 target_link_libraries(theia android log vulkan z)

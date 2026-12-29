@@ -14,6 +14,7 @@ public:
     explicit GravityTree(const std::vector<Particle>& particles);
     GravityTree(std::vector<Particle>&&) = delete;
     V4 acceleration(uint32_t particle, double theta, double soft) const;
+    double potential(uint32_t particle,double theta,double soft) const;
     std::size_t nodes() const { return tree_.size(); }
     std::size_t count() const { return order_.size(); }
 private:

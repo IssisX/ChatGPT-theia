@@ -12,7 +12,7 @@ struct alignas(16) Particle {
     V4 therm; // density, pressure, temperature K, material (0 rock, 1 iron)
     V4 home; // initial local coords and originating body
     float coolingResidual=0; // unapplied, sub-ULP specific radiative loss
-    float lastShockTime=-1,shockHeat=0; // reserved until shock tracking is implemented
+    float lastShockTime=-1,shockHeat=0; // time and specific energy of last resolved viscous-heating impulse
     uint32_t clumpId=0; // unclassified; future clump analysis never aliases float bits
 };
 static_assert(sizeof(Particle)==80);

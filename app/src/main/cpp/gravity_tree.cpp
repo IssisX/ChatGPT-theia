@@ -76,4 +76,22 @@ V4 GravityTree::acceleration(uint32_t target,double theta,double soft) const{
     }
     return {float(f[0]),float(f[1]),float(f[2]),0};
 }
+// Same conservative opening geometry as acceleration() and the native GPU
+// gravity tree, with self contribution explicitly excluded.
+double GravityTree::potential(uint32_t target,double theta,double soft) const{
+    if(target>=p_.size()||!std::isfinite(theta)||theta<0||theta>1||!std::isfinite(soft)||soft<=0)throw std::invalid_argument("invalid potential traversal parameters");
+    auto x=point(p_[target]);double potential=0;
+    auto add=[&](const std::array<double,3>& q,double m){double r2=soft*soft;for(int k=0;k<3;k++){double d=q[k]-x[k];r2+=d*d;}potential-=m/std::sqrt(r2);};
+    std::array<uint32_t,1+7*maxDepth> stack{};size_t used=1;stack[0]=0;
+    while(used){
+        const auto& n=tree_[stack[--used]];
+        if(n.leaf){for(uint32_t s=n.begin;s<n.end;s++){uint32_t j=order_[s];if(j!=target)add(point(p_[j]),p_[j].pos.w);}continue;}
+        bool owns=slot_[target]>=n.begin&&slot_[target]<n.end;
+        double d2=0,offset2=0;for(int k=0;k<3;k++){double d=n.com[k]-x[k],off=n.com[k]-n.center[k];d2+=d*d;offset2+=off*off;}
+        if(!owns&&theta>0&&std::sqrt(d2)>2*n.half/theta+std::sqrt(offset2)){add(n.com,n.mass);continue;}
+        for(int j=7;j>=0;j--)if(n.child[j]!=missing){if(used==stack.size())throw std::logic_error("tree traversal overflow");stack[used++]=n.child[j];}
+    }
+    return potential;
+}
+
 }
