@@ -293,6 +293,7 @@ class MainActivity:ComponentActivity(){
                 var view by remember{mutableIntStateOf(0)}
                 var dirty by remember{mutableStateOf(false)}
                 val runDirectory=remember{File(filesDir,"runs")}
+                val installedVersion=remember{packageManager.getPackageInfo(packageName,0).versionName ?: "Unknown version"}
                 fun savedFiles()=runDirectory.listFiles{f->f.isFile&&f.extension=="theia"}?.sortedByDescending{it.lastModified()}.orEmpty()
                 var saved by remember{mutableStateOf(savedFiles())}
                 var savedDialog by remember{mutableStateOf(false)}
@@ -345,7 +346,7 @@ class MainActivity:ComponentActivity(){
                     Column(mod.background(Background).padding(horizontal=18.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(9.dp)){
                         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween){
                             Text("IMPACT INSTRUMENT",fontSize=11.sp,letterSpacing=2.sp,color=Muted)
-                            Text("0.5.0 · ANEOS tree solver",fontSize=10.sp,color=Muted)
+                            Text("$installedVersion · ANEOS tree solver",fontSize=10.sp,color=Muted)
                         }
                         Button(enabled=frame.ready&&!runBusy,onClick={
                             if(frame.replay.active){sim.returnLive{error->runMessage=error;playing=false}}

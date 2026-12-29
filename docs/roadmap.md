@@ -35,5 +35,5 @@ Live approximate tree energy and angular vector drift use the same tree gravity 
 ## 0.5.0 replay
 A bounded compressed ring captures actual complete GPU states; interpolation is purely visual. Branching restores an exact recorded state without importing interpolated particles. Saved files retain exact frames, not full replay history. Software Vulkan and Android compilation passed, but physical Fold testing remains outstanding.
 
-## Surface rendering candidate
-A separate high-dynamic-range material buffer and sphere-corrected depth come from the same particles, then a screen-space normal is estimated across a bounded local footprint. No background pixels become matter. Density controls the visible sample size; the Surface and Bare particles views show the same simulation. This is a screen-space surface approximation, not a mesh, physical relief, atmosphere, vapor, or a separate physics model.
+## 0.6.0 surface rendering
+A separate high-dynamic-range material buffer and sphere-corrected depth come from the same particles, then a screen-space normal is estimated across a bounded local footprint. No background pixels become matter. Density controls the visible sample size; the Surface and Bare particles views show the same simulation. This is a screen-space surface approximation, not a mesh, physical relief, atmosphere, vapor, or a separate physics model. Actual software Vulkan picture tests on a deterministic 10,000-particle ANEOS setup passed after refining depth normals and framing; the Fold remains untested.
