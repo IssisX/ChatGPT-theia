@@ -1,0 +1,91 @@
+#include "replay_ring.h"
+#include <zlib.h>
+#include <stdexcept>
+#include <algorithm>
+
+namespace impact {
+ReplayRing::ReplayRing(size_t budget,size_t maxFrames):budget_(budget),maxFrames_(maxFrames){
+    if(!budget_||!maxFrames_)throw std::invalid_argument("Replay budget must be positive");
+    worker_=std::thread(&ReplayRing::compressLoop,this);
+}
+ReplayRing::~ReplayRing(){
+    {std::lock_guard lock(mutex_);stopping_=true;pending_.reset();}
+    cv_.notify_all();worker_.join();
+}
+bool ReplayRing::record(const SnapshotInfo& info,std::span<const Particle> particles){
+    if(particles.size()!=info.params.count||particles.size()<256||particles.size()>250000||
+       !std::isfinite(info.time)||info.time<0)return false;
+    std::lock_guard lock(mutex_);
+    if(stopping_||busy_||pending_||(!frames_.empty()&&info.time<=frames_.back()->info.time))return false;
+    try{pending_=std::make_unique<Work>(Work{epoch_,info,{particles.begin(),particles.end()}});}
+    catch(const std::bad_alloc&){failed_=true;return false;}
+    cv_.notify_all();return true;
+}
+void ReplayRing::compressLoop(){
+    for(;;){
+        std::unique_ptr<Work> work;
+        {std::unique_lock lock(mutex_);cv_.wait(lock,[&]{return stopping_||pending_;});
+            if(stopping_)return;
+            work=std::move(pending_);busy_=true;}
+        std::shared_ptr<ReplayFrame> frame;
+        try{
+            frame=std::make_shared<ReplayFrame>();frame->info=work->info;
+            const auto* raw=reinterpret_cast<const Bytef*>(work->particles.data());
+            const uLong size=uLong(work->particles.size()*sizeof(Particle));
+            frame->checksum=uint32_t(crc32(0,raw,uInt(size)));
+            uLongf packed=compressBound(size);frame->compressed.resize(packed);
+            if(compress2(frame->compressed.data(),&packed,raw,size,Z_BEST_SPEED)!=Z_OK)throw std::runtime_error("Replay compression failed");
+            frame->compressed.resize(packed);frame->compressed.shrink_to_fit();
+        }catch(...){frame.reset();}
+        {
+            std::lock_guard lock(mutex_);
+            if(!stopping_&&work->epoch==epoch_){
+                if(!frame||frame->compressed.capacity()>budget_)failed_=true;
+                else if(frames_.empty()||frame->info.time>frames_.back()->info.time){
+                    bytes_+=frame->compressed.capacity();
+                    frames_.push_back(std::move(frame));
+                    while(bytes_>budget_||frames_.size()>maxFrames_){
+                        bytes_-=frames_.front()->compressed.capacity();frames_.pop_front();
+                    }
+                }
+            }
+            busy_=false;
+        }
+        cv_.notify_all();
+    }
+}
+void ReplayRing::reset(){
+    std::lock_guard lock(mutex_);++epoch_;pending_.reset();frames_.clear();bytes_=0;failed_=false;cv_.notify_all();
+}
+void ReplayRing::truncateAfter(float time){
+    std::lock_guard lock(mutex_);++epoch_;pending_.reset();
+    while(!frames_.empty()&&frames_.back()->info.time>time){bytes_-=frames_.back()->compressed.capacity();frames_.pop_back();}
+    cv_.notify_all();
+}
+ReplayRange ReplayRing::range() const {
+    std::lock_guard lock(mutex_);
+    if(frames_.empty())return {0,0,0,0,failed_};
+    return {frames_.front()->info.time,frames_.back()->info.time,uint32_t(frames_.size()),bytes_,failed_};
+}
+ReplayBracket ReplayRing::bracket(float time) const{
+    std::lock_guard lock(mutex_);
+    if(frames_.empty()||!std::isfinite(time))return {};
+    auto hi=std::lower_bound(frames_.begin(),frames_.end(),time,[](const auto& a,float t){return a->info.time<t;});
+    if(hi==frames_.begin())return {*hi,*hi,0};
+    if(hi==frames_.end())return {frames_.back(),frames_.back(),0};
+    if((*hi)->info.time==time)return {*hi,*hi,0};
+    auto lo=std::prev(hi);return {*lo,*hi,std::clamp((time-(*lo)->info.time)/((*hi)->info.time-(*lo)->info.time),0.f,1.f)};
+}
+bool ReplayRing::waitIdle(){
+    std::unique_lock lock(mutex_);cv_.wait(lock,[&]{return !busy_&&!pending_;});return !failed_;
+}
+SavedSnapshot ReplayRing::unpack(const ReplayFrame& frame){
+    if(frame.info.params.count<256||frame.info.params.count>250000||frame.compressed.empty())
+        throw std::runtime_error("Invalid replay frame");
+    SavedSnapshot out;out.info=frame.info;out.particles.resize(out.info.params.count);
+    auto* raw=reinterpret_cast<Bytef*>(out.particles.data());uLongf bytes=out.particles.size()*sizeof(Particle),expected=bytes;
+    if(uncompress(raw,&bytes,frame.compressed.data(),frame.compressed.size())!=Z_OK||bytes!=expected||
+       uint32_t(crc32(0,raw,uInt(bytes)))!=frame.checksum)throw std::runtime_error("Damaged replay frame");
+    return out;
+}
+}
