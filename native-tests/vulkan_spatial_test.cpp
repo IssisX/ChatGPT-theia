@@ -27,7 +27,8 @@ static void check(VkResult r){if(r!=VK_SUCCESS)throw std::runtime_error("Vulkan 
 using Push=impact::SpatialPush;
 struct Buf {VkBuffer buffer{};VkDeviceMemory memory{};void* data{};};
 int main(int argc,char** argv){
-    if(argc!=3) return 2;
+    if(argc!=3&&argc!=4) return 2;
+    const bool continuity=argc==4&&std::string(argv[3])=="continuity";
     const char* layers[]={"VK_LAYER_KHRONOS_validation"};
     const char* extensions[]={VK_EXT_DEBUG_UTILS_EXTENSION_NAME,VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME};
     VkValidationFeatureEnableEXT enabled[]={VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT};
@@ -109,7 +110,7 @@ int main(int argc,char** argv){
         barrier(VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_HOST_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT);
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&set,0,nullptr);
         auto stage=[&](uint32_t stage,uint32_t gx,uint32_t shift=0,uint32_t level=0){
-            Push p{count,groups,stage,shift,level,theta,soft,h};
+            Push p{count,groups,stage,shift,level,theta,integrate?h*.20f:soft,h};
             vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p);vkCmdDispatch(cmd,gx,1,1);
             barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT);
         };
@@ -177,6 +178,28 @@ int main(int argc,char** argv){
         return results;
     };
     impact::Params params;params.count=2049;params.seed=882;
+    if(continuity){
+        params.count=4097;params.seed=17;
+        auto earth=impact::hydrostaticPlanet(eos,1,params.core),theia=impact::hydrostaticPlanet(eos,params.massRatio,params.core);
+        auto scene=impact::profileScene(params,eos,earth,theia).particles;
+        const float h=std::cbrt(4.19f/params.count)*1.3f;
+        auto diagnostic=[&](const std::vector<impact::Particle>& particles){
+            auto d=impact::diagnostics(particles,h*.20f);
+            for(const auto& p:particles)d.energy+=double(p.pos.w)*p.vel.w;
+            return d;
+        };
+        auto before=diagnostic(scene);double elapsed=0;
+        for(int k=0;k<24;k++){
+            run(scene,h,false,true);
+            auto g=static_cast<const Global*>(buffers[6].data);elapsed+=g->stepData[0];
+            std::memcpy(scene.data(),buffers[0].data,scene.size()*sizeof(scene[0]));
+        }
+        auto after=diagnostic(scene);
+        double e=std::abs(after.energy-before.energy)/std::max(std::abs(before.energy),1e-12);
+        double l=std::abs(after.angular-before.angular)/std::max(std::abs(before.angular),1e-12);
+        std::cout<<"24 consecutive material steps; time "<<elapsed<<", energy drift "<<100*e<<"%, angular momentum drift "<<100*l<<"%\n";
+        assert(e<.005&&l<.005);
+    }else{
     auto scene=impact::makeScene(params);auto first=run(scene,.1f),second=run(scene,.1f);
     assert(std::memcmp(first.data(),second.data(),first.size()*sizeof(first[0]))==0);
     for(auto& p:scene)p.pos.x=std::nextafter(p.pos.x,std::numeric_limits<float>::infinity());
@@ -190,6 +213,7 @@ int main(int argc,char** argv){
     params.count=300;auto dense=impact::makeScene(params);for(auto& v:dense)v.pos.x=v.pos.y=v.pos.z=0.;
     run(dense,.01f,false,true,true);
     params.count=capacity;auto large=impact::profileScene(params,eos,earth,theia).particles;run(large,.04f);run(large,std::cbrt(4.19f/params.count)*1.3f,false,true);
+    }
     vkDestroyCommandPool(device,cmdpool,nullptr);vkDestroyPipeline(device,pipeline,nullptr);vkDestroyShaderModule(device,shader,nullptr);vkDestroyPipelineLayout(device,layout,nullptr);vkDestroyDescriptorPool(device,pool,nullptr);vkDestroyDescriptorSetLayout(device,setLayout,nullptr);
     for(auto b:buffers){vkUnmapMemory(device,b.memory);vkDestroyBuffer(device,b.buffer,nullptr);vkFreeMemory(device,b.memory,nullptr);}
     vkDestroyDevice(device,nullptr);destroyDebug(instance,messenger,nullptr);vkDestroyInstance(instance,nullptr);

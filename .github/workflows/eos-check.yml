@@ -20,9 +20,9 @@ jobs:
       - run: echo 'dfe59b9c2545123aed903edac7bdd12ec8f7c27de1041276877c871347a72a5a  /tmp/theia-aneos.bin' | sha256sum --check
       - name: Install CPU Vulkan and shader tools
         run: sudo apt-get update && sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers glslc spirv-tools
-      - name: Run full material hydrodynamics step at 4k and 250k
+      - name: Run consecutive material steps and energy/angular diagnostics
         run: |
           glslc --target-env=vulkan1.0 -Iapp/src/main/shaders app/src/main/shaders/spatial.comp -o /tmp/spatial.spv
           spirv-val --target-env vulkan1.0 /tmp/spatial.spv
           g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_spatial_test.cpp app/src/main/cpp/physics.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp -lvulkan -o /tmp/spatial-test
-          /tmp/spatial-test /tmp/spatial.spv /tmp/theia-aneos.bin
+          /tmp/spatial-test /tmp/spatial.spv /tmp/theia-aneos.bin continuity
