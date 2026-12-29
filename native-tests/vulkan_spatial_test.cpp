@@ -32,7 +32,8 @@ struct Buf {VkBuffer buffer{};VkDeviceMemory memory{};void* data{};};
 int main(int argc,char** argv){
     if(argc!=3&&argc!=4) return 2;
     const bool continuity=argc==4&&std::string(argv[3])=="continuity";
-    const bool impactRun=argc==4&&std::string(argv[3])=="impact";
+    const bool impactPicture=argc==4&&std::string(argv[3])=="impact-picture";
+    const bool impactRun=impactPicture||(argc==4&&std::string(argv[3])=="impact");
     const bool settling=argc==4&&std::string(argv[3])=="settling";
     const bool interfaces=argc==4&&std::string(argv[3])=="interfaces";
     const bool shock=argc==4&&std::string(argv[3])=="shock";
@@ -280,6 +281,12 @@ int main(int argc,char** argv){
         }
         std::cout<<"IMPACT RESULT time "<<lastTime*805.468/60<<" min, contact "<<contact*805.468/60<<" min, worst corrected energy drift "<<100*worstEnergy<<"%, angular "<<100*worstAngular<<"%, peak temperature "<<peak<<" K\n";
         assert(contact>0&&lastTime-contact>.3&&worstEnergy<.05&&worstAngular<.02);
+        if(impactPicture){
+            std::ofstream capture("impact-picture.bin",std::ios::binary);
+            float t=float(lastTime);uint32_t n=uint32_t(scene.size());
+            capture.write(reinterpret_cast<const char*>(&t),sizeof(t));capture.write(reinterpret_cast<const char*>(&n),sizeof(n));
+            capture.write(reinterpret_cast<const char*>(scene.data()),scene.size()*sizeof(impact::Particle));assert(capture);
+        }
     }else if(shock){
         params.count=4097;params.seed=51;
         auto scene=impact::profileScene(params,eos,impact::hydrostaticPlanet(eos,1,params.core),impact::hydrostaticPlanet(eos,params.massRatio,params.core)).particles;

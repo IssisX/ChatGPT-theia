@@ -29,7 +29,7 @@ static void check(VkResult r){if(r!=VK_SUCCESS)throw std::runtime_error("Vulkan 
 
 struct Buf {VkBuffer buffer{};VkDeviceMemory memory{};void* data{};};
 int main(int argc,char** argv){
-    if(argc!=8) return 2;
+    if(argc!=8&&argc!=9) return 2;
     const char* layers[]={"VK_LAYER_KHRONOS_validation"};
     const char* extensions[]={VK_EXT_DEBUG_UTILS_EXTENSION_NAME,VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME};
     VkValidationFeatureEnableEXT enabled[]={VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT};
@@ -137,6 +137,9 @@ int main(int argc,char** argv){
     VkPipelineDepthStencilStateCreateInfo depthState{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};depthState.depthTestEnable=depthState.depthWriteEnable=VK_TRUE;depthState.depthCompareOp=VK_COMPARE_OP_LESS;
     VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};gp.pNext=&rendering;gp.stageCount=2;gp.pStages=stages;gp.pVertexInputState=&vert;gp.pInputAssemblyState=&ia;gp.pViewportState=&viewport;gp.pRasterizationState=&raster;gp.pMultisampleState=&ms;gp.pColorBlendState=&blend;gp.pDepthStencilState=&depthState;gp.layout=layout;VkPipeline pipe{};check(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gp,nullptr,&pipe));
     VkFormat mf=VK_FORMAT_R16G16B16A16_SFLOAT;rendering.pColorAttachmentFormats=&mf;VkPipeline particles{};check(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gp,nullptr,&particles));
+    depthState.depthWriteEnable=VK_FALSE;attachment.colorWriteMask=0x7;attachment.blendEnable=VK_TRUE;attachment.srcColorBlendFactor=attachment.dstColorBlendFactor=VK_BLEND_FACTOR_ONE;attachment.colorBlendOp=VK_BLEND_OP_ADD;
+    VkPipeline vapor{};check(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gp,nullptr,&vapor));
+    attachment.blendEnable=VK_FALSE;attachment.colorWriteMask=0xf;
     rendering.pColorAttachmentFormats=&imageInfo.format;rendering.depthAttachmentFormat=VK_FORMAT_UNDEFINED;depthState.depthTestEnable=depthState.depthWriteEnable=VK_FALSE;stages[0].module=sv;stages[1].module=sf;gp.layout=surfacePL;VkPipeline composite{};check(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gp,nullptr,&composite));
     stages[0].module=gv;stages[1].module=gf;gp.layout=guidePL;VkPipeline guides{};check(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gp,nullptr,&guides));
     VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};ci.queueFamilyIndex=family;ci.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;VkCommandPool cmdpool{};check(vkCreateCommandPool(device,&ci,nullptr,&cmdpool));
@@ -149,7 +152,7 @@ int main(int argc,char** argv){
     constexpr auto DS=VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
     constexpr auto FS=VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, CA=VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
     uint32_t lastFound=0;
-    auto render=[&](float factor,bool live,bool smooth=false,uint32_t count=1,float zoom=3.f,float radius=.2f,int view=0,const char* name=nullptr,uint32_t guideCount=0,float shownTime=0.f){
+    auto render=[&](float factor,bool live,bool smooth=false,uint32_t count=1,float zoom=3.f,float radius=.2f,int view=0,const char* name=nullptr,uint32_t guideCount=0,float shownTime=0.f,float yaw=0.f,float pitch=0.f){
         bind(first.buffer,live?first.buffer:second.buffer);
         check(vkResetCommandBuffer(cmd,0));VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};check(vkBeginCommandBuffer(cmd,&begin));
         VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};host.srcStageMask=VK_PIPELINE_STAGE_2_HOST_BIT;host.srcAccessMask=VK_ACCESS_2_HOST_WRITE_BIT;host.dstStageMask=VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;host.dstAccessMask=VK_ACCESS_2_SHADER_READ_BIT;
@@ -157,12 +160,16 @@ int main(int argc,char** argv){
         transition(picture,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_2_NONE,0,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
         transition(depth.im,depth.aspect,depthReady?(depthRead?VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL):VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,depthReady?(depthRead?FS:DS):VK_PIPELINE_STAGE_2_NONE,depthReady?(depthRead?VK_ACCESS_2_SHADER_SAMPLED_READ_BIT:VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT):0,DS,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT|VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);depthReady=true;depthRead=false;
         if(smooth)transition(matter.im,matter.aspect,matterReady?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,matterReady?FS:VK_PIPELINE_STAGE_2_NONE,matterReady?VK_ACCESS_2_SHADER_SAMPLED_READ_BIT:0,CA,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};color.imageView=smooth?matter.view:imageView;color.imageLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;color.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;color.storeOp=VK_ATTACHMENT_STORE_OP_STORE;color.clearValue.color={{0,0,0,1}};
+        VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};color.imageView=smooth?matter.view:imageView;color.imageLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;color.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;color.storeOp=VK_ATTACHMENT_STORE_OP_STORE;color.clearValue.color={{0,0,0,0}};
         VkRenderingAttachmentInfo depa{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};depa.imageView=depth.view;depa.imageLayout=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;depa.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;depa.storeOp=smooth?VK_ATTACHMENT_STORE_OP_STORE:VK_ATTACHMENT_STORE_OP_DONT_CARE;depa.clearValue.depthStencil={1.f,0};
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};ri.renderArea=rect;ri.layerCount=1;ri.colorAttachmentCount=1;ri.pColorAttachments=&color;ri.pDepthAttachment=&depa;vkCmdBeginRendering(cmd,&ri);
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,smooth?particles:pipe);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&set,0,nullptr);
-        const float push[12]={0,0,zoom,1,radius,float(view),factor,smooth?1.f:0.f,shownTime,live?0.f:1.f,0,0};vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_VERTEX_BIT,0,48,push);vkCmdDraw(cmd,6,count,0,0);vkCmdEndRendering(cmd);
+        float push[12]={yaw,pitch,zoom,1,radius,float(view),factor,smooth?1.f:0.f,shownTime,live?0.f:1.f,smooth?1.f:0.f,0};vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_VERTEX_BIT,0,48,push);vkCmdDraw(cmd,6,count,0,0);vkCmdEndRendering(cmd);
         if(smooth){
+            transition(matter.im,matter.aspect,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,CA,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,CA,VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            transition(depth.im,depth.aspect,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,DS,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,DS,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+            color.loadOp=depa.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;vkCmdBeginRendering(cmd,&ri);
+            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,vapor);push[10]=2.f;vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_VERTEX_BIT,0,48,push);vkCmdDraw(cmd,6,count,0,0);vkCmdEndRendering(cmd);color.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;
             transition(matter.im,matter.aspect,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,CA,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,FS,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
             transition(depth.im,depth.aspect,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,DS,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,FS,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);matterReady=depthRead=true;
             color.imageView=imageView;ri.pDepthAttachment=nullptr;vkCmdBeginRendering(cmd,&ri);
@@ -172,7 +179,7 @@ int main(int argc,char** argv){
             transition(picture,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,CA,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,CA,VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
             color.imageView=imageView;color.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;ri.pDepthAttachment=nullptr;vkCmdBeginRendering(cmd,&ri);
             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,guides);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,guidePL,0,1,&guideSet,0,nullptr);
-            float overlay[8]={0,0,zoom,1,float(W),float(H),0,0};vkCmdPushConstants(cmd,guidePL,VK_SHADER_STAGE_VERTEX_BIT,0,32,overlay);vkCmdDraw(cmd,6,guideCount,0,0);vkCmdEndRendering(cmd);
+            float overlay[8]={yaw,pitch,zoom,1,float(W),float(H),0,0};vkCmdPushConstants(cmd,guidePL,VK_SHADER_STAGE_VERTEX_BIT,0,32,overlay);vkCmdDraw(cmd,6,guideCount,0,0);vkCmdEndRendering(cmd);
         }
         transition(picture,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
         VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.imageExtent={W,H,1};vkCmdCopyImageToBuffer(cmd,picture,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,readback.buffer,1,&copy);
@@ -265,9 +272,66 @@ int main(int argc,char** argv){
     std::memcpy(first.data,scene.particles.data(),N*sizeof(Particle));
     render(0,true,true,N,7.8f,.8f*.1f,8,"cut-open-surface.ppm");
     render(0,true,false,N,7.8f,.8f*.1f,13,"cut-open-phase.ppm");
+    // Surface emission is from the actual EOS temperature; a camera
+    // orbit changes sunlight direction relative to a cold object's face.
+    Particle testMatter{};testMatter.pos.w=.0008f;
+    float testRho=.2f;auto coldState=eos.rhoTemperature(Material::Rock,testRho,300.f);assert(coldState.inRange);
+    testMatter.therm={testRho,coldState.pressure,coldState.temperature,0};
+    std::memcpy(first.data,&testMatter,sizeof(testMatter));
+    render(0,true,true,1,3,.2f,0,"cold-day.ppm");
+    auto day=centerSum();std::vector<uint8_t> coldPicture(pixels,pixels+W*H*4);
+    render(0,true,true,1,3,.2f,0,"cold-night.ppm",0,0,3.141592653589793f);
+    auto night=centerSum();
+    std::cout<<"Fixed world sun center RGB sums: day "<<day<<", night "<<night<<std::endl;
+    assert(day>night+45);
+    auto hotState=eos.rhoTemperature(Material::Rock,testRho,5800.f);assert(hotState.inRange);
+    testMatter.therm={testRho,hotState.pressure,hotState.temperature,0};
+    std::memcpy(first.data,&testMatter,sizeof(testMatter));
+    render(0,true,true,1,3,.2f,0,"hot-emission-halo.ppm");
+    auto hotDay=centerSum();uint32_t glowPixels=0;
+    for(uint32_t i=0;i<W*H;i++){
+        auto cold=coldPicture.data()+4*i;auto hot=pixels+4*i;
+        if(cold[0]+cold[1]+cold[2]==0&&hot[0]+hot[1]+hot[2]>12)++glowPixels;
+    }
+    for(auto [x,y]:{std::pair{0u,0u},std::pair{W-1,0u},std::pair{0u,H-1},std::pair{W-1,H-1}}){auto q=pixels+4*(y*W+x);assert(q[0]+q[1]+q[2]==0);}
+    assert(hotDay>day+50&&glowPixels>80);
+    assert(std::memcmp(first.data,&testMatter,sizeof(testMatter))==0);
+    std::cout<<"PASS thermal emission and bounded optical halo: "<<glowPixels<<" actual light-spread pixels beyond cold silhouette"<<std::endl;
+    // Real low-pressure rock vapor. Overlapping samples add light instead
+    // of replacing each other, and opaque cold matter blocks rear vapor.
+    Particle gas{};gas.pos.w=.0008f;
+    float gasRho=float(1./densityUnit);auto gasState=eos.rhoTemperature(Material::Rock,gasRho,7000.f);assert(gasState.inRange);
+    gas.therm={gasRho,gasState.pressure,gasState.temperature,0};
+    std::memcpy(first.data,&gas,sizeof(gas));render(0,true,false,1,3,.2f,5);
+    auto gpix=pixels+4*(H/2*W+W/2);assert(gpix[1]>gpix[0]+55);
+    render(0,true,true,1,3,.2f,0,"single-vapor.ppm");auto oneGas=centerSum();
+    std::array<Particle,2> overlap{gas,gas};std::memcpy(first.data,overlap.data(),sizeof(overlap));
+    render(0,true,true,2,3,.2f,0,"overlap-vapor.ppm");auto twoGas=centerSum();
+    assert(oneGas>0&&twoGas>oneGas+5);
+    Particle shield=testMatter;shield.therm={testRho,coldState.pressure,coldState.temperature,0};shield.pos.z=.4f;
+    std::memcpy(first.data,&shield,sizeof(shield));render(0,true,true,1,3,.2f,0);auto shieldOnly=centerSum();
+    gas.pos.z=-.4f;overlap={shield,gas};std::memcpy(first.data,overlap.data(),sizeof(overlap));
+    render(0,true,true,2,3,.2f,0,"blocked-vapor.ppm");assert(centerSum()==shieldOnly);
+    std::cout<<"PASS optical vapor contributions: single "<<oneGas<<", overlap "<<twoGas<<"; opaque foreground blocks rear vapor"<<std::endl;
+    if(argc==9){
+        // This optional file is captured only after executing the real
+        // production compute impact; do not generate a fictional collision.
+        std::ifstream cap(argv[8],std::ios::binary);assert(cap);
+        float simulatedTime;uint32_t n;cap.read(reinterpret_cast<char*>(&simulatedTime),sizeof(simulatedTime));cap.read(reinterpret_cast<char*>(&n),sizeof(n));
+        assert(n>0&&n<=N&&std::isfinite(simulatedTime)&&simulatedTime>0);
+        std::vector<Particle> snapshot(n);cap.read(reinterpret_cast<char*>(snapshot.data()),n*sizeof(Particle));assert(cap);
+        float extent=1.f;for(const auto& p:snapshot){assert(std::isfinite(p.pos.x)&&std::isfinite(p.pos.y)&&std::isfinite(p.pos.z));extent=std::max(extent,float(std::sqrt(dot(p.pos,p.pos))));}
+        std::memcpy(first.data,snapshot.data(),n*sizeof(Particle));
+        const float zoom=std::max(3.f,extent*2.4f),radius=.8f*std::cbrt(4.19f/float(n))*1.3f;
+        render(0,true,true,n,zoom,radius,16,"actual-impact-surface.ppm",0,simulatedTime,0.1f,0.12f);
+        render(0,true,false,n,zoom,radius,20,"actual-impact-bare.ppm",0,simulatedTime,0.1f,0.12f);
+        render(0,true,true,n,zoom,radius,24,"actual-impact-cut.ppm",0,simulatedTime,0.1f,0.12f);
+        assert(std::memcmp(first.data,snapshot.data(),n*sizeof(Particle))==0);
+        std::cout<<"PASS rendered actual "<<n<<"-particle impact snapshot at "<<simulatedTime*805.468/60<<" simulated minutes"<<std::endl;
+    }
     vkDestroyPipeline(device,guides,nullptr);vkDestroyShaderModule(device,gv,nullptr);vkDestroyShaderModule(device,gf,nullptr);vkDestroyPipelineLayout(device,guidePL,nullptr);vkDestroyDescriptorPool(device,guidePool,nullptr);vkDestroyDescriptorSetLayout(device,guideLayout,nullptr);
     std::cout<<"PASS surface reconstruction and exact replay with real staged ANEOS particles\n";
-    vkDestroyPipeline(device,particles,nullptr);vkDestroyPipeline(device,composite,nullptr);vkDestroyShaderModule(device,sv,nullptr);vkDestroyShaderModule(device,sf,nullptr);
+    vkDestroyPipeline(device,vapor,nullptr);vkDestroyPipeline(device,particles,nullptr);vkDestroyPipeline(device,composite,nullptr);vkDestroyShaderModule(device,sv,nullptr);vkDestroyShaderModule(device,sf,nullptr);
     vkDestroyPipelineLayout(device,surfacePL,nullptr);vkDestroyDescriptorPool(device,surfacePool,nullptr);vkDestroyDescriptorSetLayout(device,surfaceLayout,nullptr);vkDestroySampler(device,sampler,nullptr);
     for(auto image:{matter,depth}){vkDestroyImageView(device,image.view,nullptr);vkDestroyImage(device,image.im,nullptr);vkFreeMemory(device,image.mem,nullptr);}
     vkDestroyCommandPool(device,cmdpool,nullptr);vkDestroyPipeline(device,pipe,nullptr);vkDestroyShaderModule(device,vs,nullptr);vkDestroyShaderModule(device,fs,nullptr);vkDestroyPipelineLayout(device,layout,nullptr);vkDestroyDescriptorPool(device,pool,nullptr);vkDestroyDescriptorSetLayout(device,ds,nullptr);
