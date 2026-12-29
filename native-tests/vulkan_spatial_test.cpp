@@ -32,6 +32,7 @@ struct Buf {VkBuffer buffer{};VkDeviceMemory memory{};void* data{};};
 int main(int argc,char** argv){
     if(argc!=3&&argc!=4) return 2;
     const bool continuity=argc==4&&std::string(argv[3])=="continuity";
+    const bool impactRun=argc==4&&std::string(argv[3])=="impact";
     const bool shock=argc==4&&std::string(argv[3])=="shock";
     const bool cooling=argc==4&&std::string(argv[3])=="cooling";
     const bool prefix=argc==4&&std::string(argv[3])=="prefix";
@@ -148,7 +149,7 @@ int main(int argc,char** argv){
             assert(std::memcmp(final,scene.data(),count*sizeof(scene[0]))!=0);
             assert(gl->diagnosticMeta[2]==1&&gl->diagnosticMeta[3]==1);
             for(float a:gl->diagnostics)assert(std::isfinite(a));
-            std::cout<<count<<" particle adaptive KDK step: time "<<gl->stepData[0]<<", smoothing "<<gl->stepData[2]<<", max neighbors "<<gl->control[1]<<", software Vulkan "<<seconds<<"s"<<std::endl;
+            if(!impactRun)std::cout<<count<<" particle adaptive KDK step: time "<<gl->stepData[0]<<", smoothing "<<gl->stepData[2]<<", max neighbors "<<gl->control[1]<<", software Vulkan "<<seconds<<"s"<<std::endl;
             return results;
         }
         if(bad){assert(gl->low[3]!=0);for(auto v:results)assert(v.x==0&&v.y==0&&v.z==0);return results;}
@@ -212,6 +213,24 @@ int main(int argc,char** argv){
         }
         if(query)vkDestroyQueryPool(device,query,nullptr);else std::cout<<"Timestamp unavailable on this device\n";
         std::cout<<"PASS exact parallel radix prefixes, including uneven chunks and full 250k capacity\n";
+    }else if(impactRun){
+        params.count=2048;params.angle=45;params.speed=1.08f;params.massRatio=.12f;params.seed=17;
+        auto scene=impact::profileScene(params,eos,impact::hydrostaticPlanet(eos,1,params.core),impact::hydrostaticPlanet(eos,params.massRatio,params.core)).particles;
+        const float h=std::cbrt(4.19f/params.count)*1.3f;
+        double contact=-1,peak=0,lastTime=0;float worstEnergy=0,worstAngular=0;
+        for(int k=0;k<1500;k++){
+            run(scene,h,false,true,false,k>0,true);const auto* state=static_cast<const Global*>(buffers[6].data);
+            std::memcpy(scene.data(),buffers[0].data,scene.size()*sizeof(scene[0]));lastTime=state->stepData[0];
+            double e0=state->baseline[0],e=std::abs((double(state->diagnostics[0])+state->radiation[0]-e0)/std::max(std::abs(e0),1e-12));
+            double l0=std::hypot(double(state->baseline[1]),double(state->baseline[2]),double(state->baseline[3]));double l=std::hypot(double(state->diagnostics[1])-state->baseline[1],double(state->diagnostics[2])-state->baseline[2],double(state->diagnostics[3])-state->baseline[3])/std::max(l0,1e-12);
+            worstEnergy=std::max(worstEnergy,float(e));worstAngular=std::max(worstAngular,float(l));
+            for(auto& p:scene)peak=std::max(peak,double(p.therm.z));
+            if(contact<0&&k%10==0){double nearest=1e30;for(auto& a:scene)if(a.home.w==0)for(auto& b:scene)if(b.home.w==1){auto d=a.pos-b.pos;nearest=std::min(nearest,dot(d,d));}if(nearest<state->stepData[2]*state->stepData[2]){contact=lastTime;std::cout<<"ACTUAL cross-origin SPH close encounter at "<<contact*805.468/60<<" min\n";}}
+            if(k%100==0)std::cout<<"IMPACT PROGRESS "<<k<<" steps; "<<lastTime*805.468/60<<" min, corrected energy drift "<<100*e<<"%, angular drift "<<100*l<<"%, peak T "<<peak<<"\n";
+            if(contact>0&&lastTime-contact>.3)break;
+        }
+        std::cout<<"IMPACT RESULT time "<<lastTime*805.468/60<<" min, contact "<<contact*805.468/60<<" min, worst corrected energy drift "<<100*worstEnergy<<"%, angular "<<100*worstAngular<<"%, peak temperature "<<peak<<" K\n";
+        assert(contact>0&&lastTime-contact>.3&&worstEnergy<.05&&worstAngular<.02);
     }else if(shock){
         params.count=4097;params.seed=51;
         auto scene=impact::profileScene(params,eos,impact::hydrostaticPlanet(eos,1,params.core),impact::hydrostaticPlanet(eos,params.massRatio,params.core)).particles;
