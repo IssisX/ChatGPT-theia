@@ -32,6 +32,7 @@ struct Buf {VkBuffer buffer{};VkDeviceMemory memory{};void* data{};};
 int main(int argc,char** argv){
     if(argc!=3&&argc!=4) return 2;
     const bool continuity=argc==4&&std::string(argv[3])=="continuity";
+    const bool cooling=argc==4&&std::string(argv[3])=="cooling";
     const bool prefix=argc==4&&std::string(argv[3])=="prefix";
     const char* layers[]={"VK_LAYER_KHRONOS_validation"};
     const char* extensions[]={VK_EXT_DEBUG_UTILS_EXTENSION_NAME,VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME};
@@ -100,7 +101,7 @@ int main(int argc,char** argv){
     constexpr float theta=.4f,soft=.02f;
     struct Pair {uint32_t code,index;};
     using Global=impact::SpatialState;
-    auto run=[&](const std::vector<impact::Particle>& scene,float h,bool bad=false,bool integrate=false,bool reject=false,bool keepState=false){
+    auto run=[&](const std::vector<impact::Particle>& scene,float h,bool bad=false,bool integrate=false,bool reject=false,bool keepState=false,bool radiate=false){
         uint32_t count=uint32_t(scene.size()),groups=(count+63)/64;
         std::memcpy(buffers[0].data,scene.data(),count*sizeof(scene[0]));
         // Deliberately dirty all reused buffers. A stage may not rely on
@@ -118,7 +119,7 @@ int main(int argc,char** argv){
             vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p);vkCmdDispatch(cmd,gx,1,1);
             barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT);
         };
-        if(integrate)impact::spatialStep(count,stage);
+        if(integrate)impact::spatialStep(count,stage,radiate);
         else {impact::spatialTree(count,stage);stage(12,groups);}
         barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_HOST_READ_BIT);
         check(vkEndCommandBuffer(cmd));VkSubmitInfo s{VK_STRUCTURE_TYPE_SUBMIT_INFO};s.commandBufferCount=1;s.pCommandBuffers=&cmd;
@@ -137,7 +138,7 @@ int main(int argc,char** argv){
             if(gl->control[0]!=0u)std::cerr<<"Refused: "<<gl->control[0]<<" status "<<gl->status[0]<<" cause "<<gl->control[3]<<" max neighbors "<<gl->control[1]<<" time "<<gl->stepData[0]<<" dt "<<gl->stepData[1]<<std::endl;
             assert(gl->control[0]==0&&gl->stepData[0]>0&&gl->stepData[1]<=.0021f&&gl->control[1]<=256&&gl->stepData[3]>=gl->control[1]);
             for(uint32_t i=0;i<count;i++){
-                std::array<float,16> raw{};std::memcpy(raw.data(),&final[i],sizeof(final[i]));for(float v:raw)assert(std::isfinite(v));
+                std::array<float,16> raw{};std::memcpy(raw.data(),&final[i],sizeof(raw));for(float v:raw)assert(std::isfinite(v));
                 assert(final[i].pos.w==scene[i].pos.w&&std::memcmp(&final[i].home,&scene[i].home,16)==0);
                 auto state=eos.rhoEnergy(impact::Material(uint32_t(final[i].therm.w)),final[i].therm.x,final[i].vel.w);
                 assert(state.inRange&&std::abs(final[i].therm.z-state.temperature)<.002f*std::max(1.f,state.temperature));
@@ -210,6 +211,56 @@ int main(int argc,char** argv){
         }
         if(query)vkDestroyQueryPool(device,query,nullptr);else std::cout<<"Timestamp unavailable on this device\n";
         std::cout<<"PASS exact parallel radix prefixes, including uneven chunks and full 250k capacity\n";
+    }else if(cooling){
+        params.count=4097;params.seed=37;
+        auto scene=impact::profileScene(params,eos,impact::hydrostaticPlanet(eos,1,params.core),impact::hydrostaticPlanet(eos,params.massRatio,params.core)).particles;
+        float h=std::cbrt(4.19f/params.count)*1.3f;
+        for(auto& p:scene){auto hot=eos.rhoTemperature(impact::Material(uint32_t(p.therm.w)),p.therm.x,40000.f);assert(hot.inRange);p.vel.w=hot.u;p.therm.y=hot.pressure;p.therm.z=hot.temperature;}
+        auto copied=[&]{auto* a=static_cast<const impact::Particle*>(buffers[0].data);return std::vector<impact::Particle>(a,a+scene.size());};
+        run(scene,h,false,true);const auto uncooled=copied();
+        run(scene,h,false,true,false,false,true);const auto cooled=copied();const auto state=*static_cast<const Global*>(buffers[6].data);
+        const auto* keys=static_cast<const Pair*>(buffers[2].data);
+        // Independent CPU line-of-sight census from actual GPU cell keys.
+        // A cell contributes at most two faces per direction, including an
+        // isolated single cell. No enclosed cell can contribute a face.
+        struct Bounds {int lo=64,hi=-1;};std::array<std::array<Bounds,4096>,3> columns{};
+        std::vector<double> mass(cells,0.);std::vector<uint32_t> cell(scene.size());
+        auto xyz=[](uint32_t key){std::array<int,3> out{};for(uint32_t k=0;k<6;k++)for(uint32_t d=0;d<3;d++)out[d]|=((key>>(3*k+d))&1u)<<k;return out;};
+        for(uint32_t k=0;k<scene.size();k++){auto [key,i]=keys[k];cell[i]=key;mass[key]+=uncooled[i].pos.w;auto a=xyz(key);
+            for(uint32_t axis=0;axis<3;axis++){auto& line=columns[axis][a[(axis+1)%3]+64*a[(axis+2)%3]];line.lo=std::min(line.lo,a[axis]);line.hi=std::max(line.hi,a[axis]);}}
+        double emitted=0,residual=0,requested=0;uint32_t exposed=0,shielded=0,limited=0;
+        for(uint32_t i=0;i<scene.size();i++){
+            const auto& a=uncooled[i];const auto& b=cooled[i];assert(std::memcmp(&a.pos,&b.pos,16)==0&&std::memcmp(&a.vel,&b.vel,12)==0);
+            assert(a.therm.x==b.therm.x&&a.therm.w==b.therm.w&&a.vel.w>=b.vel.w);
+            auto coords=xyz(cell[i]);int faces=0;
+            for(uint32_t axis=0;axis<3;axis++){const auto& line=columns[axis][coords[(axis+1)%3]+64*coords[(axis+2)%3]];faces+=(coords[axis]==line.lo)+(coords[axis]==line.hi);}
+            if(faces==0){++shielded;assert(a.vel.w==b.vel.w&&b.coolingResidual==0);continue;}++exposed;
+            double width=2.*state.domain[3]/64,radius=std::cbrt(3.*a.pos.w/(4.*3.141592653589793*a.therm.x));
+            double area=std::min((2./3.)*faces*width*width*a.pos.w/mass[cell[i]],4.*3.141592653589793*radius*radius);
+            double want=4.961784251929006e-24*std::pow(double(a.therm.z),4)*area*state.stepData[1]/a.pos.w;
+            auto cold=eos.rhoTemperature(impact::Material(uint32_t(a.therm.w)),a.therm.x,1.f);assert(cold.inRange);
+            double cap=.05*std::max(0.,double(a.vel.w)-cold.u);if(want>cap)++limited;want=std::min(want,cap);
+            double actual=double(a.vel.w)-b.vel.w;double total=actual+b.coolingResidual;
+            assert(std::abs(total-want)<std::max(1e-11,0.002*want));
+            emitted+=a.pos.w*actual;residual+=a.pos.w*b.coolingResidual;requested+=a.pos.w*want;
+        }
+        assert(exposed>0&&shielded>0&&emitted>0&&residual>=0);
+        assert(std::abs(emitted+residual-requested)<.002*requested);
+        assert(std::abs(state.radiation[0]-emitted)<.002*emitted&&state.radiation[0]==state.radiation[1]&&state.radiation[2]==float(limited));
+        std::cout<<"Cooling: "<<exposed<<" exposed, "<<shielded<<" shielded; emitted "<<emitted<<", carried "<<residual<<", independent request "<<requested<<", limited "<<limited<<"\n";
+        // A persisted partial-ULP residual and the total loss must survive
+        // reopening so the next radiating step is bit-identical.
+        impact::SnapshotInfo info;info.params=params;info.time=state.stepData[0];info.h=h;info.contactMph=20000;
+        std::copy_n(state.baseline,4,info.baseline);std::copy_n(state.diagnostics,4,info.diagnostics);std::copy_n(state.diagnosticMeta,4,info.diagnosticMeta);
+        info.escapedEnergy=state.radiation[0];info.escapedCorrection=state.radiation[3];
+        auto file=std::filesystem::temp_directory_path()/("theia-cooled-"+std::to_string(getpid())+".theia");
+        impact::saveSnapshot(file,info,cooled);auto opened=impact::loadSnapshot(file);std::filesystem::remove(file);
+        run(cooled,h,false,true,false,true,true);auto expected=copied();auto expectedState=*static_cast<const Global*>(buffers[6].data);
+        Global restored{};restored.stepData[0]=opened.info.time;std::copy_n(opened.info.baseline,4,restored.baseline);std::copy_n(opened.info.diagnostics,4,restored.diagnostics);std::copy_n(opened.info.diagnosticMeta,4,restored.diagnosticMeta);restored.radiation[0]=opened.info.escapedEnergy;restored.radiation[3]=opened.info.escapedCorrection;
+        std::memcpy(buffers[6].data,&restored,sizeof(restored));run(opened.particles,h,false,true,false,true,true);
+        assert(std::memcmp(expected.data(),buffers[0].data,expected.size()*sizeof(expected[0]))==0);
+        assert(std::memcmp(expectedState.radiation,static_cast<const Global*>(buffers[6].data)->radiation,16)==0);
+        std::cout<<"PASS opaque-surface exposure, Stefan-Boltzmann energy ledger, sub-ULP residual and exact saved continuation\n";
     }else if(continuity){
         params.count=4097;params.seed=17;
         auto earth=impact::hydrostaticPlanet(eos,1,params.core),theia=impact::hydrostaticPlanet(eos,params.massRatio,params.core);
@@ -274,7 +325,7 @@ int main(int argc,char** argv){
     params.count=4097;auto small=impact::profileScene(params,eos,earth,theia).particles;run(small,std::cbrt(4.19f/params.count)*1.3f,false,true);
     params.count=300;auto dense=impact::makeScene(params);for(auto& v:dense)v.pos.x=v.pos.y=v.pos.z=0.;
     run(dense,.01f,false,true,true);
-    params.count=capacity;auto large=impact::profileScene(params,eos,earth,theia).particles;run(large,.04f);run(large,std::cbrt(4.19f/params.count)*1.3f,false,true);
+    params.count=capacity;auto large=impact::profileScene(params,eos,earth,theia).particles;run(large,.04f);run(large,std::cbrt(4.19f/params.count)*1.3f,false,true,false,false,true);
     }
     vkDestroyCommandPool(device,cmdpool,nullptr);vkDestroyPipeline(device,pipeline,nullptr);vkDestroyShaderModule(device,shader,nullptr);vkDestroyPipelineLayout(device,layout,nullptr);vkDestroyDescriptorPool(device,pool,nullptr);vkDestroyDescriptorSetLayout(device,setLayout,nullptr);
     for(auto b:buffers){vkUnmapMemory(device,b.memory);vkDestroyBuffer(device,b.buffer,nullptr);vkFreeMemory(device,b.memory,nullptr);}

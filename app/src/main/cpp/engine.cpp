@@ -100,6 +100,7 @@ public:
     impact::Params params;
     float time=0,h=.16f,contactMph=0;
     float energyDrift=NAN,angularDrift=NAN;
+    float escapedEnergy=0,lastRadiated=0,lastCoolingLimited=0;
     bool depthReady=false, running=false, swapDirty=false;
     std::string error;
     impact::ReplayRing replay;
@@ -199,7 +200,7 @@ public:
         createPreviewGpu();
         reset(params);
     }
-    void resetMeasurement(){gpuTiming={};acceptedSteps=refusedSteps=0;worstNeighbors=0;lastDt=0;hottest=0;}
+    void resetMeasurement(){gpuTiming={};acceptedSteps=refusedSteps=0;worstNeighbors=0;lastDt=0;hottest=0;escapedEnergy=lastRadiated=lastCoolingLimited=0;}
     void beginTiming(bool enabled){
         timingCount=0;timingOverflow=false;
         if(!timestampPool||!enabled)return;
@@ -227,14 +228,15 @@ public:
            <<"Limits: "<<p.limits.maxPerStageDescriptorStorageBuffers<<" storage buffers/stage; "<<p.limits.maxStorageBufferRange<<" bytes/buffer\n"
            <<"Particles: "<<params.count<<"; viewport: "<<extent.width<<"x"<<extent.height<<"; surface: "<<(surfaceComposite?"supported":"unavailable")<<"\n"
            <<"Sim time: "<<time*805./60.<<" min; accepted steps: "<<acceptedSteps<<"; refused: "<<refusedSteps<<"; last dt: "<<lastDt*805.<<" s; maximum attempted neighbors: "<<worstNeighbors<<"\n"
-           <<"Highest Android thermal status: "<<hottest<<"; energy drift (%): ";
+           <<"Highest Android thermal status: "<<hottest<<"; energy drift incl. radiated energy (%): ";
         if(std::isfinite(energyDrift))out<<energyDrift;else out<<"not measured";
         out<<"; angular drift (%): ";if(std::isfinite(angularDrift))out<<angularDrift;else out<<"not measured";out<<"\n";
+        out<<std::scientific<<"Opaque-surface radiation estimate, escaped J: "<<double(escapedEnergy)*impact::earthMass*impact::energyUnit<<"; last step J: "<<double(lastRadiated)*impact::earthMass*impact::energyUnit<<std::fixed<<"; limited particles last step: "<<lastCoolingLimited<<"\n";
         if(!error.empty())out<<"Last refusal: "<<error<<"\n";
         if(!timestampPool){out<<"GPU hardware timestamps unavailable; no timing estimate fabricated.\n";return out.str();}
         auto line=[&](const char* name,const impact::TimingStat& t){if(t.count)out<<name<<": last "<<t.last<<" ms; avg "<<t.average()<<" ms; worst "<<t.worst<<" ms ("<<t.count<<" samples)\n";};
         line("Whole GPU frame",gpuTiming.frame);line("Solver work per step",gpuTiming.solver);
-        static constexpr const char* names[]={"Bounds reset","Bounds","Domain","Keys","Histogram","Radix prefix","Radix scatter","Clear ranges","Ranges","Leaf moments","Tree parents","Gravity","Neighbor counts","Neighbor retry","Neighbor gate","Density and EOS","Pressure work","Time-step gate","First kick/drift","Second kick/EOS","Step setup","Backup","Drift gate","Commit clock","Rollback gate","Density gate","Diag partials","Diag final","Picture"};
+        static constexpr const char* names[]={"Bounds reset","Bounds","Domain","Keys","Histogram","Radix prefix","Radix scatter","Clear ranges","Ranges","Leaf moments","Tree parents","Gravity","Neighbor counts","Neighbor retry","Neighbor gate","Density and EOS","Pressure work","Time-step gate","First kick/drift","Second kick/EOS","Step setup","Backup","Drift gate","Commit clock","Rollback gate","Density gate","Diag partials","Diag final","Exposure clear","Sky-facing cells","Radiation","Picture"};
         for(uint32_t k=0;k<=impact::GpuTiming::draw;k++)line(names[k],gpuTiming.group[k]);
         return out.str();
     }
@@ -366,12 +368,12 @@ public:
         replay.reset();lastCapture=-1;
     }
     void readDiagnostics(const impact::SpatialState& state){
-        energyDrift=angularDrift=NAN;
+        energyDrift=angularDrift=NAN;escapedEnergy=state.radiation[0];lastRadiated=state.radiation[1];lastCoolingLimited=state.radiation[2];
         if(state.diagnosticMeta[2]>0.5f&&state.diagnosticMeta[3]>0.5f){
             double E=state.baseline[0],es=state.diagnosticMeta[0];
             double L=std::hypot(double(state.baseline[1]),double(state.baseline[2]),double(state.baseline[3]));
             double ls=state.diagnosticMeta[1];
-            energyDrift=std::abs(E)>std::max(1e-12,es*1e-6)?float(100.*(double(state.diagnostics[0])-E)/std::abs(E)):NAN;
+            energyDrift=std::abs(E)>std::max(1e-12,es*1e-6)?float(100.*(double(state.diagnostics[0])+double(state.radiation[0])-E)/std::abs(E)):NAN;
             angularDrift=L>std::max(1e-12,ls*1e-6)?float(100.*std::hypot(double(state.diagnostics[1])-state.baseline[1],double(state.diagnostics[2])-state.baseline[2],double(state.diagnostics[3])-state.baseline[3])/L):NAN;
         }
     }
@@ -379,6 +381,7 @@ public:
         impact::SpatialState state{};std::memcpy(&state,spatialBuffers[5].map,sizeof(state));
         impact::SnapshotInfo info;info.params=params;info.time=time;info.h=h;info.contactMph=contactMph;
         std::copy_n(state.baseline,4,info.baseline);std::copy_n(state.diagnostics,4,info.diagnostics);std::copy_n(state.diagnosticMeta,4,info.diagnosticMeta);
+        info.escapedEnergy=state.radiation[0];info.escapedCorrection=state.radiation[3];
         info.yaw=yaw;info.pitch=pitch;info.zoom=zoom;info.view=view;return info;
     }
     void capture(float yaw,float pitch,float zoom,uint32_t view){
@@ -409,6 +412,7 @@ public:
         loadEos();
         impact::SpatialState state{};state.stepData[0]=info.time;
         std::copy_n(info.baseline,4,state.baseline);std::copy_n(info.diagnostics,4,state.diagnostics);std::copy_n(info.diagnosticMeta,4,state.diagnosticMeta);
+        state.radiation[0]=info.escapedEnergy;state.radiation[3]=info.escapedCorrection;
         impact::ApproachForecast forecast;
         if(info.time==0.f){ensureProfiles(info.params);forecast=impact::predictApproach(saved.particles,earthProfile.radius,theiaProfile.radius);}
         installParticles(saved.particles,state);setPreview(forecast);
@@ -599,7 +603,7 @@ public:
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT);
             markTiming(stage);
         };
-        impact::spatialStep(params.count,dispatch);
+        impact::spatialStep(params.count,dispatch,true);
         memBarrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_HOST_READ_BIT);
     }
     float draw(bool active,float yaw,float pitch,float zoom,int view,int thermal){

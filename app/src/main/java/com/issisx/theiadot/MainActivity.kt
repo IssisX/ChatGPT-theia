@@ -382,7 +382,7 @@ class MainActivity:ComponentActivity(){
                         if(frame.time>0f&&!frame.replay.active){
                             val e=if(frame.energyDrift.isFinite())"%+.4f%%".format(frame.energyDrift) else "—"
                             val a=if(frame.angularDrift.isFinite())"%.4f%%".format(frame.angularDrift) else "—"
-                            Text("Energy drift $e · Angular drift $a",fontSize=12.sp,color=Ink)
+                            Text("Energy drift (incl. radiation) $e · Angular drift $a",fontSize=12.sp,color=Ink)
                             Text("Tree estimate · — means the reference is near zero or unavailable",fontSize=10.sp,color=Muted)
                         }
                         if(frame.replay.active){
@@ -455,7 +455,7 @@ class MainActivity:ComponentActivity(){
                         }else{
                             Text("GPU ANEOS tree solver · ${setup.count} particles",color=Muted,fontSize=12.sp)
                         }
-                        Text("ANEOS material data: Dou 2024 (CC BY 4.0). Saved runs and replay branches retain exact particles. Phase view uses original ANEOS coexistence curves; radiation and Fold performance are not proven.",fontSize=11.sp,color=Muted)
+                        Text("ANEOS material data: Dou 2024 (CC BY 4.0). Saved runs and replay branches retain exact particles. Phase view uses original ANEOS coexistence curves. Cooling estimates emission from an opaque outer surface, not vapor opacity. Fold performance is not proven.",fontSize=11.sp,color=Muted)
                         Spacer(Modifier.height(14.dp))
                     }
                 }

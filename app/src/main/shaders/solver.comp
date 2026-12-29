@@ -1,7 +1,7 @@
 #version 450
 // Exact small-run GPU reference, not the 250k tree solver.
 layout(local_size_x=64) in;
-struct Particle { vec4 pos; vec4 vel; vec4 therm; vec4 home; };
+struct Particle { vec4 pos; vec4 vel; vec4 therm; vec4 home; float coolingResidual; float lastShockTime; float shockHeat; uint clumpId; };
 layout(std430,set=0,binding=0) buffer Particles { Particle p[]; };
 layout(std430,set=0,binding=1) buffer Forces { vec4 accel[]; };
 layout(push_constant) uniform Push { uint n; uint stage; float dt; float h; float soft; float cooling; float spare; float spare2; } pc;

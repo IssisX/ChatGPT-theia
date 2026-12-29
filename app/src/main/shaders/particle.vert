@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "phase.glsl"
-struct Particle { vec4 pos; vec4 vel; vec4 therm; vec4 home; };
+struct Particle { vec4 pos; vec4 vel; vec4 therm; vec4 home; float coolingResidual; float lastShockTime; float shockHeat; uint clumpId; };
 layout(std430,set=0,binding=0) readonly buffer Particles { Particle p[]; };
 layout(std430,set=0,binding=1) readonly buffer ReplayEndpoint { Particle endpoint[]; };
 layout(push_constant) uniform Push { vec4 cam; vec4 opts; } pc;

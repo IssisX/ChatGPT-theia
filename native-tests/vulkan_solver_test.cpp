@@ -89,7 +89,7 @@ int main(int argc,char** argv){
         check(vkEndCommandBuffer(cmd));VkSubmitInfo s{VK_STRUCTURE_TYPE_SUBMIT_INFO};s.commandBufferCount=1;s.pCommandBuffers=&cmd;check(vkQueueSubmit(queue,1,&s,VK_NULL_HANDLE));check(vkQueueWaitIdle(queue));
         std::vector<impact::Particle> result(count);std::memcpy(result.data(),particles.data,result.size()*sizeof(result[0]));
         for(uint32_t i=0;i<count;i++){
-            std::array<float,16> raw{};std::memcpy(raw.data(),&result[i],sizeof(result[i]));for(float x:raw)assert(std::isfinite(x));
+            std::array<float,16> raw{};std::memcpy(raw.data(),&result[i],sizeof(raw));for(float x:raw)assert(std::isfinite(x));
             std::array<float,4> fraw{};std::memcpy(fraw.data(),&accelerations[i],sizeof(accelerations[i]));for(float x:fraw)assert(std::isfinite(x));
             assert(result[i].pos.w==scene[i].pos.w&&std::memcmp(&result[i].home,&scene[i].home,16)==0);
         }

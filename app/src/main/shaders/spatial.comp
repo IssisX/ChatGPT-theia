@@ -9,14 +9,14 @@ layout(local_size_x=64) in;
 const uint CELLS=262144u;
 const uint LEVELS=6u;
 const uint NODES=299593u;
-struct Particle { vec4 pos; vec4 vel; vec4 therm; vec4 home; };
+struct Particle { vec4 pos; vec4 vel; vec4 therm; vec4 home; float coolingResidual; float lastShockTime; float shockHeat; uint clumpId; };
 layout(std430,set=0,binding=0) buffer Particles { Particle p[]; };
 layout(std430,set=0,binding=1) buffer KeysA { uvec2 a[]; };
 layout(std430,set=0,binding=2) buffer KeysB { uvec2 b[]; };
 layout(std430,set=0,binding=3) buffer Radix { uint offsets[]; };
 layout(std430,set=0,binding=4) buffer Ranges { uvec2 ranges[]; };
 layout(std430,set=0,binding=5) buffer MassTree { vec4 moments[]; }; // center of mass.xyz, mass
-layout(std430,set=0,binding=6) buffer Global { uvec4 low; uvec4 high; vec4 domain; uvec4 status; vec4 stepData; uvec4 control; vec4 baseline; vec4 diagnostics; vec4 diagnosticMeta; }; // low.w: invalid input, high.w: max neighbor count, status.x: traversal errors
+layout(std430,set=0,binding=6) buffer Global { uvec4 low; uvec4 high; vec4 domain; uvec4 status; vec4 stepData; uvec4 control; vec4 baseline; vec4 diagnostics; vec4 diagnosticMeta; vec4 radiation; }; // low.w: invalid input, high.w: max neighbor count, status.x: traversal errors
 layout(std430,set=0,binding=7) buffer Results { vec4 result[]; }; // accel.xyz, neighbor count
 layout(std430,set=0,binding=8) buffer Backup { Particle saved[]; };
 layout(std430,set=0,binding=9) readonly buffer MaterialTable { uint eosWords[]; };
@@ -236,8 +236,9 @@ void main(){
         EosSample mat=eosRhoEnergy(uint(p[i].therm.w),p[i].therm.x,p[i].vel.w);
         if(badVec(p[i].vel.xyz)||!mat.valid||!eosFinite(mat.pressure)||!eosFinite(mat.temperature))atomicOr(status.x,32u);
         else p[i].therm.yz=vec2(mat.pressure,mat.temperature);
+        hydro[i].w=0.;result[i].w=0.; // no radiation until the exposure pass
     }else if(pc.stage==20u){
-        if(i==0u){stepData.y=0.;stepData.z=pc.h;stepData.w=0.;control=uvec4(0);}
+        if(i==0u){stepData.y=0.;stepData.z=pc.h;stepData.w=0.;control=uvec4(0);if(stepData.x==0.)radiation=vec4(0);}
     }else if(pc.stage==21u){
         if(i<pc.n)saved[i]=p[i];
     }else if(pc.stage==22u){
@@ -264,6 +265,7 @@ void main(){
             vec3 angular=m*cross(p[i].pos.xyz,p[i].vel.xyz);
             sums=vec4(kin+thermal+grav,angular);
             scale=vec4(kin+abs(thermal)+abs(grav),length(angular),0,0);
+            if(pc.level==1u)scale.zw=vec2(hydro[i].w,result[i].w);
         }
         diagSum[lane]=sums;diagScale[lane]=scale;barrier();
         for(uint stride=32u;stride>0u;stride>>=1u){
@@ -282,6 +284,64 @@ void main(){
         }
         bool finite=!any(isnan(totals))&&!any(isinf(totals))&&!any(isnan(scale))&&!any(isinf(scale));
         if(pc.level==0u){baseline=totals;diagnosticMeta=vec4(scale.xy,finite?1.:0.,0.);}
-        else {diagnostics=totals;diagnosticMeta.w=finite?1.:0.;}
+        else {diagnostics=totals;diagnosticMeta.w=finite?1.:0.;
+            // Only committed steps reach this reduction. Retain actual
+            // representable losses, not the requested loss or rejected work.
+            precise float y=scale.z-radiation.w,next=radiation.x+y;
+            radiation.w=(next-radiation.x)-y;radiation.x=next;
+            radiation.y=scale.z;radiation.z=scale.w;
+        }
+    }else if(pc.stage==28u){
+        // After gravity and the second kick, tree positions are no longer
+        // needed. Reuse each leaf's xyz for six directional exposure flags.
+        // The mass in w remains immutable until the next tree rebuild.
+        if(i<CELLS&&control.x==0u)moments[offsetAt(LEVELS)+i].xyz=vec3(0);
+    }else if(pc.stage==29u){
+        // 4096 lines per axis. Find the first and last occupied voxel on
+        // each line: a covered interior cell gets no direct sky radiation.
+        // One dispatch per axis prevents component read/modify/write races.
+        if(i>=4096u||control.x!=0u)return;
+        uint axis=pc.level,u=i&63u,v=i>>6u,first=sentinel,last=sentinel;
+        uvec3 cell=uvec3(0);cell[(axis+1u)%3u]=u;cell[(axis+2u)%3u]=v;
+        for(uint k=0u;k<64u;k++){cell[axis]=k;uint key=morton(cell);if(ranges[key].y>ranges[key].x){if(first==sentinel)first=key;last=key;}}
+        if(first!=sentinel){moments[offsetAt(LEVELS)+first][axis]=first==last?2.:1.;
+            if(first!=last)moments[offsetAt(LEVELS)+last][axis]=1.;}
+    }else if(pc.stage==30u){
+        if(i>=pc.n||control.x!=0u)return;
+        uint target=b[i].y;vec4 leaf=moments[offsetAt(LEVELS)+b[i].x];
+        float rho=p[target].therm.x,m=p[target].pos.w,temp=p[target].therm.z;
+        float old=p[target].vel.w,residual=p[target].coolingResidual;
+        if(!eosFinite(residual)||residual<0.){atomicOr(status.x,32u);return;}
+        // Six projected directions, isotropic mean projected area factor
+        // 2/3. Partition cell area by mass and cap it at the particle's
+        // volume-equivalent sphere area so a remote sparse voxel cannot
+        // radiate as a planetary-size square. This is an opaque surface
+        // estimate, not a material opacity or diffusion calculation.
+        float width=2.*domain.w/64.,faces=leaf.x+leaf.y+leaf.z;
+        float radius=pow(max(3.*m/(4.*PI*rho),1e-30),1./3.);
+        float area=min((2./3.)*faces*width*width*m/max(leaf.w,1e-30),4.*PI*radius*radius);
+        // SI Stefan-Boltzmann constant converted to G=Mearth=Rearth=1:
+        // sigma * R^2 * sqrt(R^3/GM) / (M * GM/R).
+        float t2=temp*temp;
+        float request=4.961784252e-24*t2*t2*area*stepData.y/m+residual;
+        if(!eosFinite(request)||request<0.){atomicOr(status.x,32u);return;}
+        if(request==0.)return;
+        uint material=uint(p[target].therm.w);EosGrid grid=eosGrid(material);
+        EosSample floorState=eosRhoTemperature(material,rho,eosVal(grid.t));
+        if(!floorState.valid){atomicOr(status.x,32u);return;}
+        float cap=.05*max(old-floorState.u,0.),loss=min(request,cap);
+        result[target].w=request>cap?1.:0.; // disclose split-step limiter
+        precise float after=old-loss;
+        // Round toward the old energy, not past the requested loss; carry
+        // the unresolved fraction into the next exact saved particle state.
+        precise float actual=old-after;
+        if(actual>loss&&after<old){after=uintBitsToFloat(floatBitsToUint(after)+1u);actual=old-after;}
+        p[target].coolingResidual=max(loss-actual,0.);
+        if(actual>0.){
+            EosSample cooled=eosRhoEnergy(material,rho,after);
+            if(!cooled.valid||!eosFinite(cooled.temperature)||!eosFinite(cooled.pressure)){atomicOr(status.x,32u);return;}
+            p[target].vel.w=after;p[target].therm.yz=vec2(cooled.pressure,cooled.temperature);
+            hydro[target].w=m*actual;
+        }
     }
 }

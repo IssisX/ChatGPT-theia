@@ -41,5 +41,8 @@ A separate high-dynamic-range material buffer and sphere-corrected depth come fr
 ## 0.7.0 approach guide
 The guide integrates the inverse-square two-body forecast from the actual mass-weighted particle centers and velocities, using continuum profile radii to mark contact. It displays the two dashed center trajectories and the perpendicular contact offset when paused at zero. This is an explicit point-mass forecast rather than a prediction of deformation or moon formation. The host checked 27 ANEOS starts across 3 mass ratios, 3 angles and 3 speeds.
 
-## Performance candidate
+## 0.8.0 performance milestone
 Remove the single-invocation radix prefix bottleneck using all 64 workgroup lanes, four contiguous chunks per digit. It produces the same integer offsets and stable ordering without additional buffers or dispatches. The first 64 solver steps and one in 16 subsequent frames collect hardware timestamps, when the Vulkan queue supports them, by stage. Copy performance report exports observed maxima and averages, simulation progress, actual GPU limits, viewport and thermal status. It never transmits data automatically, invents a GPU timing, or calls sampled timing an exhaustive worst case.
+
+## 0.9.0 candidate: matter phase and radiative energy
+Diagnostic matter phase uses original ANEOS coexistence curves, rendered from the actual saved or live density and temperature. Opaque surface cooling reuses the spatial index, with a compensated energy ledger and persistent sub-ULP particle residual. Version-1 saves migrate to the extended state without discarding runs. This is approximate surface emission, not a complete radiative-transfer solver.

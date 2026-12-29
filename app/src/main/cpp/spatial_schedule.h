@@ -16,8 +16,9 @@ struct SpatialState {
     float stepData[4]; // time, dt, smoothing length, max attempted occupancy in both halves
     uint32_t control[4]; // refusal flags, max neighbors, occupancy accepted, persisted numerical refusal bits
     float baseline[4], diagnostics[4], diagnosticMeta[4]; // E,Lx,Ly,Lz; baseline scales, baseline valid, current valid
+    float radiation[4]; // cumulative escaped energy, last escaped, last limited count, compensated-sum correction
 };
-static_assert(sizeof(SpatialState)==144);
+static_assert(sizeof(SpatialState)==160);
 
 // A single command sequence is used by Android and the headless test.
 // The caller inserts a compute write -> compute read/write dependency after
@@ -32,7 +33,7 @@ void spatialTree(uint32_t n,Dispatch&& stage){
     stage(11,groups,0,0);
 }
 template<class Dispatch>
-void spatialStep(uint32_t n,Dispatch&& stage){
+void spatialStep(uint32_t n,Dispatch&& stage,bool surfaceCooling=false){
     const uint32_t groups=blocks(n);
     auto fluid=[&](uint32_t half){
         spatialTree(n,stage);
@@ -41,6 +42,12 @@ void spatialStep(uint32_t n,Dispatch&& stage){
     };
     stage(20,1,0,0);stage(21,groups,0,0);
     fluid(0);stage(26,groups,0,0);stage(27,1,0,0);stage(18,groups,0,0);stage(22,1,0,0);
-    fluid(1);stage(19,groups,0,0);stage(23,1,0,0);stage(26,groups,0,1);stage(27,1,0,1);stage(24,groups,0,0);
+    fluid(1);stage(19,groups,0,0);
+    if(surfaceCooling){
+        stage(25,1,0,0);stage(28,spatialCells/64,0,0);
+        for(uint32_t axis=0;axis<3;axis++)stage(29,64,0,axis);
+        stage(30,groups,0,0);
+    }
+    stage(23,1,0,0);stage(26,groups,0,1);stage(27,1,0,1);stage(24,groups,0,0);
 }
 }

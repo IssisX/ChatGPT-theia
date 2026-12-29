@@ -14,6 +14,8 @@ namespace impact {
 namespace {
 constexpr uint32_t magic=0x31525554u; // TUR1, little-endian
 using Header=std::array<uint32_t,32>;
+struct LegacyParticle {V4 pos,vel,therm,home;};
+static_assert(sizeof(LegacyParticle)==64);
 static_assert(std::endian::native==std::endian::little);
 float num(uint32_t v){return std::bit_cast<float>(v);}
 uint32_t bits(float v){return std::bit_cast<uint32_t>(v);}
@@ -26,7 +28,7 @@ void validate(const SnapshotInfo& i){
         throw std::runtime_error("Saved run contains invalid settings");
     for(size_t k=0;k<4;k++)if(!std::isfinite(i.baseline[k])||!std::isfinite(i.diagnostics[k])||!std::isfinite(i.diagnosticMeta[k]))
         throw std::runtime_error("Saved run contains invalid conservation data");
-    if(i.diagnosticMeta[0]<0||i.diagnosticMeta[1]<0||(i.diagnosticMeta[2]!=0&&i.diagnosticMeta[2]!=1)||
+    if(!std::isfinite(i.escapedEnergy)||i.escapedEnergy<0||!std::isfinite(i.escapedCorrection)||i.diagnosticMeta[0]<0||i.diagnosticMeta[1]<0||(i.diagnosticMeta[2]!=0&&i.diagnosticMeta[2]!=1)||
        (i.diagnosticMeta[3]!=0&&i.diagnosticMeta[3]!=1))
         throw std::runtime_error("Saved run contains invalid diagnostic flags");
 }
@@ -34,9 +36,10 @@ void validateParticles(const SnapshotInfo& i,std::span<const Particle> particles
     if(particles.size()!=i.params.count)throw std::runtime_error("Saved run particle count mismatch");
     double mass=0,earth=0,core=0;
     for(const auto& p:particles){
-        auto lanes=std::bit_cast<std::array<float,16>>(p);
+        auto lanes=std::bit_cast<std::array<float,16>>(LegacyParticle{p.pos,p.vel,p.therm,p.home});
         if(std::any_of(lanes.begin(),lanes.end(),[](float x){return !std::isfinite(x);})||
            p.pos.w<=0||p.vel.w<0||p.therm.x<=0||p.therm.y<0||p.therm.z<=0||
+           !std::isfinite(p.coolingResidual)||p.coolingResidual<0||!within(p.lastShockTime,-1,1e7)||!std::isfinite(p.shockHeat)||p.shockHeat<0||
            (p.therm.w!=0&&p.therm.w!=1)||(p.home.w!=0&&p.home.w!=1))
             throw std::runtime_error("Saved run contains invalid particle state");
         mass+=p.pos.w;if(p.home.w==0)earth+=p.pos.w;if(p.therm.w==1)core+=p.pos.w;
@@ -46,20 +49,20 @@ void validateParticles(const SnapshotInfo& i,std::span<const Particle> particles
 }
 Header encode(const SnapshotInfo& i){
     const auto& p=i.params;
-    Header h{magic,1,p.count,p.seed,bits(p.angle),bits(p.speed),bits(p.massRatio),bits(p.core),bits(p.spin),
+    Header h{magic,2,p.count,p.seed,bits(p.angle),bits(p.speed),bits(p.massRatio),bits(p.core),bits(p.spin),
         bits(i.time),bits(i.h),bits(i.contactMph)};
     for(size_t k=0;k<4;k++){h[12+k]=bits(i.baseline[k]);h[16+k]=bits(i.diagnostics[k]);h[20+k]=bits(i.diagnosticMeta[k]);}
-    h[24]=bits(i.yaw);h[25]=bits(i.pitch);h[26]=bits(i.zoom);h[27]=i.view;h[28]=p.count*sizeof(Particle);
+    h[24]=bits(i.yaw);h[25]=bits(i.pitch);h[26]=bits(i.zoom);h[27]=i.view;h[28]=p.count*sizeof(Particle);h[29]=bits(i.escapedEnergy);h[30]=bits(i.escapedCorrection);
     return h;
 }
 SnapshotInfo decode(const Header& h){
-    if(h[0]!=magic||h[1]!=1)throw std::runtime_error("Unsupported saved run version");
-    if(h[2]>250000||h[28]!=uint64_t(h[2])*sizeof(Particle)||h[29]||h[30]||h[31])throw std::runtime_error("Invalid saved run length");
+    if(h[0]!=magic||(h[1]!=1&&h[1]!=2))throw std::runtime_error("Unsupported saved run version");
+    if(h[2]>250000||h[28]!=uint64_t(h[2])*(h[1]==1?sizeof(LegacyParticle):sizeof(Particle))||(h[1]==1&&(h[29]||h[30]))||h[31])throw std::runtime_error("Invalid saved run length");
     SnapshotInfo i;
     i.params={h[2],num(h[4]),num(h[5]),num(h[6]),num(h[7]),h[3],num(h[8])};
     i.time=num(h[9]);i.h=num(h[10]);i.contactMph=num(h[11]);
     for(size_t k=0;k<4;k++){i.baseline[k]=num(h[12+k]);i.diagnostics[k]=num(h[16+k]);i.diagnosticMeta[k]=num(h[20+k]);}
-    i.yaw=num(h[24]);i.pitch=num(h[25]);i.zoom=num(h[26]);i.view=h[27];validate(i);return i;
+    i.yaw=num(h[24]);i.pitch=num(h[25]);i.zoom=num(h[26]);i.view=h[27];if(h[1]==2){i.escapedEnergy=num(h[29]);i.escapedCorrection=num(h[30]);}validate(i);return i;
 }
 struct Gzip {
     gzFile file;
@@ -103,7 +106,11 @@ void saveSnapshot(const std::filesystem::path& path,const SnapshotInfo& info,std
 SavedSnapshot loadSnapshot(const std::filesystem::path& path){
     Gzip f(path,"rb");Header h{};f.read(h.data(),sizeof(h));
     SavedSnapshot out;out.info=decode(h);out.particles.resize(out.info.params.count);
-    f.read(out.particles.data(),out.particles.size()*sizeof(Particle));char extra;
+    if(h[1]==1){
+        std::vector<LegacyParticle> old(out.particles.size());f.read(old.data(),old.size()*sizeof(LegacyParticle));
+        for(size_t k=0;k<old.size();++k)out.particles[k]={old[k].pos,old[k].vel,old[k].therm,old[k].home};
+    }else f.read(out.particles.data(),out.particles.size()*sizeof(Particle));
+    char extra;
     if(gzread(f.file,&extra,1)!=0||!gzeof(f.file))throw std::runtime_error("Unexpected or corrupt saved run data");
     f.close();validateParticles(out.info,out.particles);return out;
 }

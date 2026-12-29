@@ -1,7 +1,7 @@
 name: Saved simulation and conservation
 on:
   push:
-    branches: [live-diagnostics, performance-path]
+    branches: [live-diagnostics, performance-path, radiative-cooling]
   workflow_dispatch:
 permissions:
   contents: read
@@ -26,7 +26,7 @@ jobs:
           g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/run_snapshot_test.cpp app/src/main/cpp/run_snapshot.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp -lz -o /tmp/run-snapshot
           /tmp/run-snapshot /tmp/theia-aneos.bin
       - name: Run consecutive material steps, diagnostics and saved-frame continuation
-        if: github.ref_name != 'performance-path'
+        if: github.ref_name == 'live-diagnostics' || github.event_name == 'workflow_dispatch'
         run: |
           glslc --target-env=vulkan1.0 -Iapp/src/main/shaders app/src/main/shaders/spatial.comp -o /tmp/spatial.spv
           spirv-val --target-env vulkan1.0 /tmp/spatial.spv
@@ -41,3 +41,14 @@ jobs:
           spirv-val --target-env vulkan1.0 /tmp/spatial.spv
           g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_spatial_test.cpp app/src/main/cpp/physics.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp app/src/main/cpp/run_snapshot.cpp -lvulkan -lz -o /tmp/spatial-test
           /tmp/spatial-test /tmp/spatial.spv /tmp/theia-aneos.bin prefix
+      - name: Verify opaque-surface radiation and updated particle ABI
+        if: github.ref_name == 'radiative-cooling'
+        run: |
+          glslc --target-env=vulkan1.0 -Iapp/src/main/shaders app/src/main/shaders/spatial.comp -o /tmp/spatial.spv
+          spirv-val --target-env vulkan1.0 /tmp/spatial.spv
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_spatial_test.cpp app/src/main/cpp/physics.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp app/src/main/cpp/run_snapshot.cpp -lvulkan -lz -o /tmp/spatial-test
+          /tmp/spatial-test /tmp/spatial.spv /tmp/theia-aneos.bin cooling
+          glslc --target-env=vulkan1.0 app/src/main/shaders/solver.comp -o /tmp/solver.spv
+          spirv-val --target-env vulkan1.0 /tmp/solver.spv
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_solver_test.cpp app/src/main/cpp/physics.cpp -lvulkan -o /tmp/vulkan-test
+          /tmp/vulkan-test /tmp/solver.spv

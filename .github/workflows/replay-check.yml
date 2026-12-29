@@ -1,7 +1,7 @@
 name: Replay and picture verification
 on:
   push:
-    branches: [replay-timeline, surface-picture, approach-preview, matter-phase]
+    branches: [replay-timeline, surface-picture, approach-preview, matter-phase, radiative-cooling]
   workflow_dispatch:
 permissions:
   contents: read
