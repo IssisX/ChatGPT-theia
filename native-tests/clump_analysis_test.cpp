@@ -29,6 +29,7 @@ int main(int argc,char**argv){
     assert(std::abs(r.clumps[1].orbit.period-2*std::numbers::pi*std::sqrt(125./1.04))<1e-5);
     assert(!analyzeClumps(p,0.f,.02f).clumps[1].moonCandidate);
     ClumpCamera camera{0,0,12,1,.1f,false,false};auto marks=projectClumpMarkers(r,p,{},0,1.f,camera);assert(marks.size()==2&&std::abs(marks[0].x-.5f)<1e-6&&marks[1].x>marks[0].x&&marks[1].kind==2);
+    camera.targetX=.6f;auto centered=projectClumpMarkers(r,p,{},0,1.f,camera);assert(centered.size()==2&&std::abs(centered[0].x-(.5f-.5f*1.85f*.6f/12.f))<1e-6);camera.targetX=0;
     auto moved=p;for(auto& a:moved)a.pos.x+=1.f;
     auto movedMarks=projectClumpMarkers(r,p,moved,.5f,1.1f,camera);
     assert(movedMarks.size()==2&&std::abs(movedMarks[0].x-(.5f+.5f*1.85f*.5f/12.f))<1e-6);

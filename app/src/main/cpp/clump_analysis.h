@@ -34,7 +34,7 @@ OrbitElements relativeOrbit(const Clump& primary,const Clump& other);
 ClumpReport analyzeClumps(std::span<const Particle> particles,float time,float softening);
 std::string describeClumps(const ClumpReport& report);
 struct ClumpMarker {float x=0,y=0;uint32_t id=0,kind=0;};
-struct ClumpCamera {float yaw=0,pitch=0,zoom=0,aspect=0,radius=0;bool cut=false,surface=false;};
+struct ClumpCamera {float yaw=0,pitch=0,zoom=0,aspect=0,radius=0;bool cut=false,surface=false;float targetX=0;};
 // Reproject the current positions of previously classified particle IDs,
 // including recorded interpolation. Never extrapolate an old centroid.
 std::vector<ClumpMarker> projectClumpMarkers(const ClumpReport&,std::span<const Particle> first,std::span<const Particle> endpoint,

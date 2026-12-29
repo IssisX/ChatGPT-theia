@@ -24,7 +24,7 @@ void validate(const SnapshotInfo& i){
     const auto& p=i.params;
     if(p.count<256||p.count>250000||!within(p.angle,0,89)||!within(p.speed,.1,3)||!within(p.massRatio,.01,1)||
        !within(p.core,0,.85)||!within(p.spin,-.6,.6)||!within(i.time,0,1e7)||!within(i.h,1e-4,2)||
-       !within(i.contactMph,1,1e6)||!std::isfinite(i.yaw)||!within(i.pitch,-1.45,1.45)||!within(i.zoom,1.8,35)||(i.view&7u)>5u||(i.view&~31u)!=0u)
+       !within(i.contactMph,1,1e6)||!std::isfinite(i.yaw)||!within(i.pitch,-1.45,1.45)||!within(i.zoom,1.8,35)||!within(i.cameraTargetX,-8.,8.)||(i.view&7u)>5u||(i.view&~31u)!=0u)
         throw std::runtime_error("Saved run contains invalid settings");
     for(size_t k=0;k<4;k++)if(!std::isfinite(i.baseline[k])||!std::isfinite(i.diagnostics[k])||!std::isfinite(i.diagnosticMeta[k]))
         throw std::runtime_error("Saved run contains invalid conservation data");
@@ -49,20 +49,20 @@ void validateParticles(const SnapshotInfo& i,std::span<const Particle> particles
 }
 Header encode(const SnapshotInfo& i){
     const auto& p=i.params;
-    Header h{magic,2,p.count,p.seed,bits(p.angle),bits(p.speed),bits(p.massRatio),bits(p.core),bits(p.spin),
+    Header h{magic,3,p.count,p.seed,bits(p.angle),bits(p.speed),bits(p.massRatio),bits(p.core),bits(p.spin),
         bits(i.time),bits(i.h),bits(i.contactMph)};
     for(size_t k=0;k<4;k++){h[12+k]=bits(i.baseline[k]);h[16+k]=bits(i.diagnostics[k]);h[20+k]=bits(i.diagnosticMeta[k]);}
-    h[24]=bits(i.yaw);h[25]=bits(i.pitch);h[26]=bits(i.zoom);h[27]=i.view;h[28]=p.count*sizeof(Particle);h[29]=bits(i.escapedEnergy);h[30]=bits(i.escapedCorrection);
+    h[24]=bits(i.yaw);h[25]=bits(i.pitch);h[26]=bits(i.zoom);h[27]=i.view;h[28]=p.count*sizeof(Particle);h[29]=bits(i.escapedEnergy);h[30]=bits(i.escapedCorrection);h[31]=bits(i.cameraTargetX);
     return h;
 }
 SnapshotInfo decode(const Header& h){
-    if(h[0]!=magic||(h[1]!=1&&h[1]!=2))throw std::runtime_error("Unsupported saved run version");
-    if(h[2]>250000||h[28]!=uint64_t(h[2])*(h[1]==1?sizeof(LegacyParticle):sizeof(Particle))||(h[1]==1&&(h[29]||h[30]))||h[31])throw std::runtime_error("Invalid saved run length");
+    if(h[0]!=magic||(h[1]!=1&&h[1]!=2&&h[1]!=3))throw std::runtime_error("Unsupported saved run version");
+    if(h[2]>250000||h[28]!=uint64_t(h[2])*(h[1]==1?sizeof(LegacyParticle):sizeof(Particle))||(h[1]==1&&(h[29]||h[30]))||(h[1]<3&&h[31]))throw std::runtime_error("Invalid saved run length");
     SnapshotInfo i;
     i.params={h[2],num(h[4]),num(h[5]),num(h[6]),num(h[7]),h[3],num(h[8])};
     i.time=num(h[9]);i.h=num(h[10]);i.contactMph=num(h[11]);
     for(size_t k=0;k<4;k++){i.baseline[k]=num(h[12+k]);i.diagnostics[k]=num(h[16+k]);i.diagnosticMeta[k]=num(h[20+k]);}
-    i.yaw=num(h[24]);i.pitch=num(h[25]);i.zoom=num(h[26]);i.view=h[27];if(h[1]==2){i.escapedEnergy=num(h[29]);i.escapedCorrection=num(h[30]);}validate(i);return i;
+    i.yaw=num(h[24]);i.pitch=num(h[25]);i.zoom=num(h[26]);i.view=h[27];if(h[1]>=2){i.escapedEnergy=num(h[29]);i.escapedCorrection=num(h[30]);}if(h[1]>=3)i.cameraTargetX=num(h[31]);validate(i);return i;
 }
 struct Gzip {
     gzFile file;

@@ -17,6 +17,7 @@
 #include "replay_ring.h"
 #include "orbit_preview.h"
 #include "gpu_timing.h"
+#include "camera_fit.h"
 #include <sstream>
 #include <iomanip>
 #include <memory>
@@ -26,7 +27,7 @@ namespace {
 void check(VkResult r,const char* what){if(r!=VK_SUCCESS)throw std::runtime_error(std::string(what)+" ("+std::to_string(r)+")");}
 struct Buffer { VkBuffer b=VK_NULL_HANDLE; VkDeviceMemory mem=VK_NULL_HANDLE; void* map=nullptr; };
 struct SimPush { uint32_t count,stage; float dt,h,soft,cooling,spare,spare2; };
-struct DrawPush { float yaw,pitch,zoom,aspect, size,view,replayBlend,surface, shownTime=0,replay=0,reserved0=0,reserved1=0; };
+struct DrawPush { float yaw,pitch,zoom,aspect, size,view,replayBlend,surface, shownTime=0,replay=0,reserved0=0,targetX=0; };
 static_assert(sizeof(SimPush)==32&&sizeof(DrawPush)==48);
 class Engine {
 public:
@@ -107,6 +108,8 @@ public:
     bool replaying=false,replayPairDistinct=false;
     float replayTime=0,replayBlend=0,lastCapture=-1;
     DrawPush lastPicture{};
+    impact::ApproachFrame approachFrame{};
+    float cameraTargetX=0.f;
     Buffer replayA{},replayB{};
     std::shared_ptr<const impact::ReplayFrame> aFrame,bFrame;
     explicit Engine(AAssetManager* a):assets(a){}
@@ -229,7 +232,7 @@ public:
         const auto* a=static_cast<const impact::Particle*>(replaying?replayA.map:particles.map);
         const auto* b=static_cast<const impact::Particle*>(replaying&&replayPairDistinct?replayB.map:nullptr);
         if(!a)return {};
-        const auto& pc=lastPicture;const impact::ClumpCamera camera{pc.yaw,pc.pitch,pc.zoom,pc.aspect,pc.size*1.25f,(uint32_t(pc.view)&8u)!=0,pc.surface>.5f};
+        const auto& pc=lastPicture;const impact::ClumpCamera camera{pc.yaw,pc.pitch,pc.zoom,pc.aspect,pc.size*1.25f,(uint32_t(pc.view)&8u)!=0,pc.surface>.5f,pc.targetX};
         auto markers=impact::projectClumpMarkers(*found,std::span<const impact::Particle>(a,params.count),b?std::span<const impact::Particle>(b,params.count):std::span<const impact::Particle>{},replayBlend,shown,camera);
         std::vector<float> out;for(const auto& m:markers)out.insert(out.end(),{m.x,m.y,float(m.id),float(m.kind)});return out;
     }
@@ -400,6 +403,9 @@ public:
         params=p;running=false;time=0;pristineApproach=true;energyDrift=angularDrift=NAN;frameSerial=0;error.clear();resetMeasurement();
         contactMph=float(contactSpeed*std::sqrt(impact::energyUnit)*2.236936292);
         h=std::cbrt(4.19f/float(params.count))*1.3f;
+        const auto approach=impact::approachStaging(p,earthProfile.radius,theiaProfile.radius);
+        approachFrame=impact::frameApproach(earthProfile.radius,theiaProfile.radius,approach.separation,p.massRatio,h);
+        cameraTargetX=approachFrame.targetX;
         replay.reset();lastCapture=-1;
     }
     void readDiagnostics(const impact::SpatialState& state){
@@ -417,7 +423,7 @@ public:
         impact::SnapshotInfo info;info.params=params;info.time=time;info.h=h;info.contactMph=contactMph;
         std::copy_n(state.baseline,4,info.baseline);std::copy_n(state.diagnostics,4,info.diagnostics);std::copy_n(state.diagnosticMeta,4,info.diagnosticMeta);
         info.escapedEnergy=state.radiation[0];info.escapedCorrection=state.radiation[3];
-        info.yaw=yaw;info.pitch=pitch;info.zoom=zoom;info.view=view;return info;
+        info.yaw=yaw;info.pitch=pitch;info.zoom=zoom;info.view=view;info.cameraTargetX=cameraTargetX;return info;
     }
     void capture(float yaw,float pitch,float zoom,uint32_t view){
         // At most one frame every 16 simulated seconds. A busy compressor
@@ -435,7 +441,7 @@ public:
         if(replaying){
             auto frame=selectedFrame();if(!frame)throw std::runtime_error("No recorded frame");
             auto saved=impact::ReplayRing::unpack(*frame);
-            saved.info.yaw=yaw;saved.info.pitch=pitch;saved.info.zoom=zoom;saved.info.view=view;
+            saved.info.yaw=yaw;saved.info.pitch=pitch;saved.info.zoom=zoom;saved.info.view=view;saved.info.cameraTargetX=cameraTargetX;
             impact::saveSnapshot(path,saved.info,saved.particles);
         }else impact::saveSnapshot(path,snapshotInfo(yaw,pitch,zoom,view),
             std::span<const impact::Particle>(static_cast<const impact::Particle*>(particles.map),params.count));
@@ -451,6 +457,7 @@ public:
         impact::ApproachForecast forecast;
         if(info.time==0.f){ensureProfiles(info.params);forecast=impact::predictApproach(saved.particles,earthProfile.radius,theiaProfile.radius);}
         installParticles(saved.particles,state);setPreview(forecast);
+        cameraTargetX=info.cameraTargetX;
         pristineApproach=false;params=info.params;h=info.h;time=info.time;contactMph=info.contactMph;running=false;frameSerial=0;error.clear();resetMeasurement();
         readDiagnostics(state);return info;
     }
@@ -681,7 +688,7 @@ public:
         VkViewport vp{0,0,float(extent.width),float(extent.height),0,1};VkRect2D rect{{0,0},extent};vkCmdSetViewport(cmd,0,1,&vp);vkCmdSetScissor(cmd,0,1,&rect);
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,smooth?surfaceParticles:graphics);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&set,0,nullptr);
         DrawPush dp{yaw,pitch,zoom,float(extent.width)/float(extent.height),.8f*h,float(view),replaying?replayBlend:0.f,smooth?1.f:0.f,replaying?replayTime:time,replaying?1.f:0.f};
-        lastPicture=dp;
+        dp.targetX=cameraTargetX;lastPicture=dp;
         if(smooth&&surfaceVapor)dp.reserved0=1.f;
         vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_VERTEX_BIT,0,sizeof(dp),&dp);vkCmdDraw(cmd,6,params.count,0,0);cmdEndRendering(cmd);
         if(smooth){
@@ -704,7 +711,7 @@ public:
             imageBarrier(images[i],VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,C,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,C,VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
             color.imageView=views[i];color.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;ri.pDepthAttachment=nullptr;cmdBeginRendering(cmd,&ri);
             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,previewPipe);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,previewPL,0,1,&previewSet,0,nullptr);
-            DrawPush guide{yaw,pitch,zoom,float(extent.width)/float(extent.height),float(extent.width),float(extent.height),0.f,0.f};
+            DrawPush guide{yaw,pitch,zoom,float(extent.width)/float(extent.height),float(extent.width),float(extent.height),cameraTargetX,0.f};
             vkCmdPushConstants(cmd,previewPL,VK_SHADER_STAGE_VERTEX_BIT,0,32,&guide);vkCmdDraw(cmd,6,previewCount,0,0);cmdEndRendering(cmd);
         }
         imageBarrier(images[i],VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,VK_PIPELINE_STAGE_2_NONE,0);
@@ -736,6 +743,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_issisx_theiadot_Native_attach(JNIEnv*
 extern "C" JNIEXPORT void JNICALL Java_com_issisx_theiadot_Native_detach(JNIEnv*,jobject,jlong p){if(p)get(p)->detach();}
 extern "C" JNIEXPORT void JNICALL Java_com_issisx_theiadot_Native_destroy(JNIEnv*,jobject,jlong p){delete get(p);}
 extern "C" JNIEXPORT void JNICALL Java_com_issisx_theiadot_Native_reset(JNIEnv* env,jobject,jlong p,jint n,jfloat angle,jfloat speed,jfloat ratio,jfloat core,jint seed,jfloat spin){try{get(p)->reset({uint32_t(n),angle,speed,ratio,core,uint32_t(seed),spin});}catch(const std::exception& e){fail(env,e);}}
+extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_recommendedZoom(JNIEnv*,jobject,jlong p){return get(p)->approachFrame.distance;}
 extern "C" JNIEXPORT jfloat JNICALL Java_com_issisx_theiadot_Native_frame(JNIEnv* env,jobject,jlong p,jboolean run,jfloat yaw,jfloat pitch,jfloat zoom,jint view,jint heat){try{return get(p)->draw(run,yaw,pitch,zoom,view,heat);}catch(const std::exception& e){fail(env,e);return 0;}}
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_issisx_theiadot_Native_frameError(JNIEnv* env,jobject,jlong p){auto* e=get(p);auto& error=e->error;return e->replaying||error.empty()?nullptr:env->NewStringUTF(error.c_str());}

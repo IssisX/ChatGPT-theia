@@ -50,6 +50,7 @@ internal object Native {
     external fun detach(p: Long)
     external fun destroy(p: Long)
     external fun reset(p: Long, n: Int, angle: Float, speed: Float, ratio: Float, core: Float, seed: Int, spin: Float)
+    external fun recommendedZoom(p: Long): Float
     external fun frame(p: Long, running: Boolean, yaw: Float, pitch: Float, zoom: Float, view: Int, heat: Int): Float
     external fun frameError(p: Long): String?
     external fun diagnosticReport(p: Long): String
@@ -83,6 +84,12 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
     @Volatile var yaw=.08f
     @Volatile var pitch=.17f
     @Volatile var zoom=7.8f
+        private set
+    private var autoFrame=true
+    private val cameraLock=Any()
+    private fun applyFraming(){synchronized(cameraLock){if(autoFrame)zoom=Native.recommendedZoom(ptr)}}
+    fun zoomBy(factor:Float){if(factor.isFinite()&&factor>0f)synchronized(cameraLock){autoFrame=false;zoom=(zoom/factor).coerceIn(1.8f,35f)}}
+    fun fitApproach(){handler.post{if(ptr!=0L&&!stopped&&appliedRevision==requestedPreview.get())synchronized(cameraLock){autoFrame=true;zoom=Native.recommendedZoom(ptr)}}}
     @Volatile var view=16
     @Volatile var clumpLabels=false
     @Volatile var thermal=0
@@ -171,6 +178,7 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
                 handler.removeCallbacks(loop)
                 // First attach builds compute and applies setup; subsequent attaches preserve GPU particle state.
                 Native.attach(ptr,s)
+                applyFraming()
                 attached=true;failure=null;lastReport=0L
                 handler.post(loop)
             }catch(t:Throwable){reportFailure(t)}
@@ -188,7 +196,7 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
         val revision=requestedPreview.incrementAndGet()
         handler.removeCallbacksAndMessages(previewToken)
         handler.postAtTime({
-            if(ptr!=0L&&!stopped&&requestedPreview.get()==revision)try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);applied=p;appliedRevision=revision;nativeReplay=false;replayProblem=null;failure=null;lastTime=0f;handler.removeCallbacks(loop);if(attached)handler.post(loop);val mph=Native.contactMph(ptr);val forecast=Native.forecast(ptr);main.post{if(requestedPreview.get()==revision)status(FrameStatus(0f,0f,attached,null,mph,p,forecastMinutes=forecast[0],forecastMiles=forecast[1]))}}catch(t:Throwable){if(requestedPreview.get()==revision)reportFailure(t)}
+            if(ptr!=0L&&!stopped&&requestedPreview.get()==revision)try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);applyFraming();applied=p;appliedRevision=revision;nativeReplay=false;replayProblem=null;failure=null;lastTime=0f;handler.removeCallbacks(loop);if(attached)handler.post(loop);val mph=Native.contactMph(ptr);val forecast=Native.forecast(ptr);main.post{if(requestedPreview.get()==revision)status(FrameStatus(0f,0f,attached,null,mph,p,forecastMinutes=forecast[0],forecastMiles=forecast[1]))}}catch(t:Throwable){if(requestedPreview.get()==revision)reportFailure(t)}
         },previewToken,android.os.SystemClock.uptimeMillis()+(if(liveAim)0L else 100L))
     }
     private val previewToken=Any()
@@ -198,7 +206,7 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
                 // Never start before a pending preview has been applied.
                 handler.removeCallbacksAndMessages(previewToken)
                 val revision=requestedPreview.get()
-                if(appliedRevision!=revision){val p=setup;try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);applied=p;appliedRevision=revision;lastTime=0f}catch(t:Throwable){reportFailure(t);return@post}}
+                if(appliedRevision!=revision){val p=setup;try{Native.reset(ptr,p.count,p.angle,p.speed,p.ratio,p.core,p.seed,p.spin);applyFraming();applied=p;appliedRevision=revision;lastTime=0f}catch(t:Throwable){reportFailure(t);return@post}}
                 running=true
             }
         }
@@ -224,7 +232,7 @@ private class Simulation(context:Context, private val status:(FrameStatus)->Unit
             try{
                 val b=Native.openRun(ptr,file.absolutePath)
                 val p=ImpactSetup(b[0],Float.fromBits(b[1]),Float.fromBits(b[2]),Float.fromBits(b[3]),Float.fromBits(b[4]),b[5],Float.fromBits(b[6]))
-                lastTime=Float.fromBits(b[7]);yaw=Float.fromBits(b[8]);pitch=Float.fromBits(b[9]);zoom=Float.fromBits(b[10]);view=b[11]
+                lastTime=Float.fromBits(b[7]);yaw=Float.fromBits(b[8]);pitch=Float.fromBits(b[9]);synchronized(cameraLock){autoFrame=false;zoom=Float.fromBits(b[10])};view=b[11]
                 setup=p;applied=p;appliedRevision=revision;nativeReplay=false;replayProblem=null;failure=null;count=0;lastReport=0
                 val forecast=if(lastTime==0f)Native.forecast(ptr) else floatArrayOf(Float.NaN,Float.NaN)
                 val next=FrameStatus(lastTime,0f,true,null,Float.fromBits(b[12]),p,Float.fromBits(b[13]),Float.fromBits(b[14]),forecastMinutes=forecast[0],forecastMiles=forecast[1])
@@ -286,7 +294,7 @@ private class VulkanView(context:Context, val sim:Simulation):SurfaceView(contex
     private var lastAimAngle=0f
     private val scale=ScaleGestureDetector(context,object:ScaleGestureDetector.SimpleOnScaleGestureListener(){
         override fun onScale(detector:ScaleGestureDetector):Boolean{
-            sim.zoom=(sim.zoom/detector.scaleFactor).coerceIn(1.8f,35f);return true
+            sim.zoomBy(detector.scaleFactor);return true
         }
     })
     init{holder.addCallback(this);isClickable=true}
@@ -332,11 +340,14 @@ class MainActivity:ComponentActivity(){
         enableEdgeToEdge()
         sim=Simulation(this){frame=it;if(it.error!=null)playing=false}
         val pref=getSharedPreferences("theia_settings",Context.MODE_PRIVATE)
-        val initial=ImpactSetup(pref.getInt("count",4096),pref.getFloat("angle",45f),pref.getFloat("speed",1.1f),pref.getFloat("ratio",.12f),pref.getFloat("core",.31f),pref.getInt("seed",17),pref.getFloat("spin",0f))
+        fun readSetup(prefix:String, defaults:ImpactSetup)=ImpactSetup(pref.getInt(prefix+"count",defaults.count),pref.getFloat(prefix+"angle",defaults.angle),pref.getFloat(prefix+"speed",defaults.speed),pref.getFloat(prefix+"ratio",defaults.ratio),pref.getFloat(prefix+"core",defaults.core),pref.getInt(prefix+"seed",defaults.seed),pref.getFloat(prefix+"spin",defaults.spin))
+        val initial=readSetup("",ImpactSetup())
+        val initialOwn=readSetup("own_",initial)
         sim.preview(initial)
         setContent{
             MaterialTheme(colorScheme=darkColorScheme(primary=Accent,background=Background,surface=Field,onBackground=Ink,onSurface=Ink)){
                 var setup by remember{mutableStateOf(initial)}
+                var ownSetup by remember{mutableStateOf(initialOwn)}
                 var showControls by remember{mutableStateOf(true)}
                 var aimOn by remember{mutableStateOf(false)}
                 var showClumps by remember{mutableStateOf(false)}
@@ -379,8 +390,16 @@ class MainActivity:ComponentActivity(){
                     confirmButton={TextButton(onClick={runMessage=if(file.delete())"Saved run deleted" else "Could not delete saved run";saved=savedFiles();deleteFile=null}){Text("Delete")}},
                     dismissButton={TextButton(onClick={deleteFile=null}){Text("Keep")}})}
 
-                fun persistSetup(p:ImpactSetup){pref.edit().putInt("count",p.count).putFloat("angle",p.angle).putFloat("speed",p.speed).putFloat("ratio",p.ratio).putFloat("core",p.core).putInt("seed",p.seed).putFloat("spin",p.spin).apply()}
-                fun change(p:ImpactSetup, liveAim:Boolean=false){
+                fun persistSetup(p:ImpactSetup){
+                    val edit=pref.edit()
+                    fun put(prefix:String,value:ImpactSetup){
+                        edit.putInt(prefix+"count",value.count).putFloat(prefix+"angle",value.angle).putFloat(prefix+"speed",value.speed)
+                            .putFloat(prefix+"ratio",value.ratio).putFloat(prefix+"core",value.core).putInt(prefix+"seed",value.seed).putFloat(prefix+"spin",value.spin)
+                    }
+                    put("",p);put("own_",ownSetup);edit.apply()
+                }
+                fun change(p:ImpactSetup, liveAim:Boolean=false, custom:Boolean=true){
+                    if(custom)ownSetup=p
                     setup=p;dirty=false;sim.preview(p,liveAim);playing=false;frame=frame.copy(ready=false)
                     if(!liveAim)persistSetup(p)
                 }
@@ -502,12 +521,16 @@ class MainActivity:ComponentActivity(){
                         }
                         if((view and 7)==5)Text("Blue: solid · gold: melting · orange: liquid · violet: mixed vapor · cyan: gas · cream: supercritical · gray: unknown. Equilibrium estimate.",fontSize=11.sp,color=Muted)
                         if(!playing&&frame.time==0f&&!dirty&&!runBusy&&!frame.replay.active){
-                            Text("Approach presets",fontSize=14.sp,fontWeight=FontWeight.Medium,color=Ink)
+                            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween){
+                                Text("Approach presets",fontSize=14.sp,fontWeight=FontWeight.Medium,color=Ink)
+                                TextButton(enabled=frame.ready,onClick={sim.fitApproach()}){Text("Fit scene",fontSize=12.sp,color=Ink)}
+                            }
                             listOf("Moon-forming candidate" to ImpactSetup(setup.count,45f,1.08f,.12f,.31f,setup.seed,0f),
                                    "Glancing impact" to ImpactSetup(setup.count,70f,1.3f,.15f,.31f,setup.seed,0f),
                                    "Head-on" to ImpactSetup(setup.count,0f,1.1f,.12f,.31f,setup.seed,0f)).forEach{(name,parameters)->
-                                OutlinedButton(onClick={change(parameters)},modifier=Modifier.fillMaxWidth()){Text(name)}
+                                OutlinedButton(onClick={change(parameters,custom=false)},modifier=Modifier.fillMaxWidth()){Text(name)}
                             }
+                            OutlinedButton(onClick={change(ownSetup,custom=false)},modifier=Modifier.fillMaxWidth()){Text("My own")}
                             Text("Presets describe input, not verified moon outcomes.",fontSize=11.sp,color=Muted)
                             Setting("Impact angle","%.0f°".format(setup.angle),setup.angle,0f..85f){change(setup.copy(angle=it))}
                             val mph=if(frame.applied==setup&&frame.contactMph>0f)"%,.0f mph".format(frame.contactMph) else "Calculating…"

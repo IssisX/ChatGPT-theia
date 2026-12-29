@@ -1,0 +1,97 @@
+name: Approach framing release check
+on:
+  push:
+    branches: [approach-framing]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  material-data:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: table
+        with:
+          path: /tmp/theia-aneos.bin
+          key: aneos-v1-${{ hashFiles('tools/pack_eos.py') }}
+      - if: steps.table.outputs.cache-hit != 'true'
+        run: python3 tools/pack_eos.py --sources /tmp/aneos-source --output /tmp/theia-aneos.bin
+      - run: echo 'dfe59b9c2545123aed903edac7bdd12ec8f7c27de1041276877c871347a72a5a  /tmp/theia-aneos.bin' | sha256sum --check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: theia-material-data
+          path: /tmp/theia-aneos.bin
+          retention-days: 1
+  android:
+    needs: material-data
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1'
+      - uses: actions/download-artifact@v4
+        with:
+          name: theia-material-data
+          path: /tmp
+      - run: |
+          echo 'dfe59b9c2545123aed903edac7bdd12ec8f7c27de1041276877c871347a72a5a  /tmp/theia-aneos.bin' | sha256sum --check
+          mkdir -p app/src/main/assets
+          cp /tmp/theia-aneos.bin app/src/main/assets/aneos.bin
+      - name: Build exact arm64 APK
+        run: gradle --no-daemon :app:assembleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: theia-unsigned-verification
+          path: app/build/outputs/apk/release/*unsigned.apk
+          if-no-files-found: error
+  gpu:
+    needs: [material-data, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: theia-material-data
+          path: /tmp
+      - uses: actions/download-artifact@v4
+        with:
+          name: theia-unsigned-verification
+          path: /tmp/theia-apk
+      - name: Install CPU Vulkan and validation
+        run: sudo apt-get update && sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers spirv-tools zlib1g-dev
+      - name: Verify exact framing, saved runs and packaged visual shaders
+        run: |
+          apk=$(find /tmp/theia-apk -name '*unsigned.apk' -print -quit)
+          test -n "$apk"
+          unzip -p "$apk" assets/aneos.bin | sha256sum
+          echo "$(unzip -p "$apk" assets/aneos.bin | sha256sum | cut -d' ' -f1)  /tmp/theia-aneos.bin" | sha256sum --check
+          echo 'dfe59b9c2545123aed903edac7bdd12ec8f7c27de1041276877c871347a72a5a  /tmp/theia-aneos.bin' | sha256sum --check
+          for shader in particle.vert particle.frag surface.vert surface.frag preview.vert preview.frag spatial.comp solver.comp; do
+            unzip -p "$apk" "assets/shaders/$shader.spv" > "/tmp/$shader.spv"
+            spirv-val --target-env vulkan1.0 "/tmp/$shader.spv"
+          done
+          echo '061c97bf909c0bdd070ad0853a5001e9ab51af528b18b74a8d0a368f6cb7ee5a  /tmp/spatial.comp.spv' | sha256sum --check
+          echo '391c589d8ea3722137ed472cd93744815253ab0e745e81c9a25336b50eea8283  /tmp/solver.comp.spv' | sha256sum --check
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/camera_fit_test.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp -o /tmp/camera-fit
+          /tmp/camera-fit /tmp/theia-aneos.bin
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/run_snapshot_test.cpp app/src/main/cpp/run_snapshot.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp -lz -o /tmp/snapshot
+          /tmp/snapshot /tmp/theia-aneos.bin
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/clump_analysis_test.cpp app/src/main/cpp/clump_analysis.cpp app/src/main/cpp/gravity_tree.cpp app/src/main/cpp/physics.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp -o /tmp/clump-test
+          /tmp/clump-test /tmp/theia-aneos.bin
+          g++ -std=c++20 -O2 -Iapp/src/main/cpp native-tests/vulkan_picture_test.cpp app/src/main/cpp/physics.cpp app/src/main/cpp/planet_profile.cpp app/src/main/cpp/profile_scene.cpp app/src/main/cpp/orbit_preview.cpp -lvulkan -o /tmp/picture-test
+          /tmp/picture-test /tmp/particle.vert.spv /tmp/particle.frag.spv /tmp/surface.vert.spv /tmp/surface.frag.spv /tmp/theia-aneos.bin /tmp/preview.vert.spv /tmp/preview.frag.spv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: theia-verified-framing-pictures
+          path: "*.ppm"
+          if-no-files-found: error
+          retention-days: 3

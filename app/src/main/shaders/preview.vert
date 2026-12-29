@@ -6,6 +6,7 @@ layout(location=0) flat out vec3 color;
 const vec2 C[6]=vec2[6](vec2(0,-1),vec2(1,-1),vec2(0,1),vec2(0,1),vec2(1,-1),vec2(1,1));
 void main(){
     Segment e=line[gl_InstanceIndex];
+    e.a.x-=pc.opts.z;e.b.x-=pc.opts.z;
     float cy=cos(pc.cam.x),sy=sin(pc.cam.x),ct=cos(pc.cam.y),st=sin(pc.cam.y);
     vec3 right=vec3(cy,0,-sy),up=vec3(sy*st,ct,cy*st),forward=vec3(sy*ct,-st,cy*ct);
     float za=pc.cam.z-dot(e.a.xyz,forward),zb=pc.cam.z-dot(e.b.xyz,forward);

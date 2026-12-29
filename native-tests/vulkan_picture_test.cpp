@@ -4,6 +4,7 @@
 #include "physics.h"
 #include "planet_profile.h"
 #include "orbit_preview.h"
+#include "camera_fit.h"
 #include <cstdint>
 #include <random>
 #include <array>
@@ -152,7 +153,7 @@ int main(int argc,char** argv){
     constexpr auto DS=VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
     constexpr auto FS=VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, CA=VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
     uint32_t lastFound=0;
-    auto render=[&](float factor,bool live,bool smooth=false,uint32_t count=1,float zoom=3.f,float radius=.2f,int view=0,const char* name=nullptr,uint32_t guideCount=0,float shownTime=0.f,float yaw=0.f,float pitch=0.f){
+    auto render=[&](float factor,bool live,bool smooth=false,uint32_t count=1,float zoom=3.f,float radius=.2f,int view=0,const char* name=nullptr,uint32_t guideCount=0,float shownTime=0.f,float yaw=0.f,float pitch=0.f,float targetX=0.f,float aspect=1.f){
         bind(first.buffer,live?first.buffer:second.buffer);
         check(vkResetCommandBuffer(cmd,0));VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};check(vkBeginCommandBuffer(cmd,&begin));
         VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};host.srcStageMask=VK_PIPELINE_STAGE_2_HOST_BIT;host.srcAccessMask=VK_ACCESS_2_HOST_WRITE_BIT;host.dstStageMask=VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;host.dstAccessMask=VK_ACCESS_2_SHADER_READ_BIT;
@@ -164,7 +165,7 @@ int main(int argc,char** argv){
         VkRenderingAttachmentInfo depa{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};depa.imageView=depth.view;depa.imageLayout=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;depa.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;depa.storeOp=smooth?VK_ATTACHMENT_STORE_OP_STORE:VK_ATTACHMENT_STORE_OP_DONT_CARE;depa.clearValue.depthStencil={1.f,0};
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};ri.renderArea=rect;ri.layerCount=1;ri.colorAttachmentCount=1;ri.pColorAttachments=&color;ri.pDepthAttachment=&depa;vkCmdBeginRendering(cmd,&ri);
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,smooth?particles:pipe);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&set,0,nullptr);
-        float push[12]={yaw,pitch,zoom,1,radius,float(view),factor,smooth?1.f:0.f,shownTime,live?0.f:1.f,smooth?1.f:0.f,0};vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_VERTEX_BIT,0,48,push);vkCmdDraw(cmd,6,count,0,0);vkCmdEndRendering(cmd);
+        float push[12]={yaw,pitch,zoom,aspect,radius,float(view),factor,smooth?1.f:0.f,shownTime,live?0.f:1.f,smooth?1.f:0.f,targetX};vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_VERTEX_BIT,0,48,push);vkCmdDraw(cmd,6,count,0,0);vkCmdEndRendering(cmd);
         if(smooth){
             transition(matter.im,matter.aspect,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,CA,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,CA,VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
             transition(depth.im,depth.aspect,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,DS,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,DS,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
@@ -179,7 +180,7 @@ int main(int argc,char** argv){
             transition(picture,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,CA,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,CA,VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
             color.imageView=imageView;color.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;ri.pDepthAttachment=nullptr;vkCmdBeginRendering(cmd,&ri);
             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,guides);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,guidePL,0,1,&guideSet,0,nullptr);
-            float overlay[8]={yaw,pitch,zoom,1,float(W),float(H),0,0};vkCmdPushConstants(cmd,guidePL,VK_SHADER_STAGE_VERTEX_BIT,0,32,overlay);vkCmdDraw(cmd,6,guideCount,0,0);vkCmdEndRendering(cmd);
+            float overlay[8]={yaw,pitch,zoom,aspect,float(W),float(H),targetX,0};vkCmdPushConstants(cmd,guidePL,VK_SHADER_STAGE_VERTEX_BIT,0,32,overlay);vkCmdDraw(cmd,6,guideCount,0,0);vkCmdEndRendering(cmd);
         }
         transition(picture,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
         VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.imageExtent={W,H,1};vkCmdCopyImageToBuffer(cmd,picture,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,readback.buffer,1,&copy);
@@ -195,6 +196,7 @@ int main(int argc,char** argv){
     std::cout<<"Replay picture centroids "<<left<<" -> "<<middle<<" -> "<<right<<" ; live "<<returned<<'\n';
     assert(left<middle-20&&right>middle+20&&std::abs(middle-(left+right)/2)<1&&left==returned);
     assert(std::memcmp(first.data,&a,sizeof(a))==0&&std::memcmp(second.data,&b,sizeof(b))==0);
+    auto shifted=render(0,true,false,1,3,.2f,1,nullptr,0,0,0,0,-.3f);assert(shifted>left+10);
     double surfaceLeft=render(0,false,true),surfaceMid=render(.5f,false,true),surfaceRight=render(1,false,true);
     assert(surfaceLeft<surfaceMid-20&&surfaceRight>surfaceMid+20&&std::abs(surfaceMid-(surfaceLeft+surfaceRight)/2)<1);
     // Actual ANEOS staging, then the same particles in side-by-side picture modes.
@@ -210,10 +212,20 @@ int main(int argc,char** argv){
     const auto* pixels=static_cast<const uint8_t*>(readback.data);
     for(auto [x,y]:{std::pair{0u,0u},std::pair{W-1,0u},std::pair{0u,H-1},std::pair{W-1,H-1}}){const auto* q=pixels+4*(y*W+x);assert(q[0]==0&&q[1]==0&&q[2]==0);}
     assert(std::memcmp(first.data,scene.particles.data(),N*sizeof(Particle))==0);
+    auto span=[&]{int low=int(W),high=-1;for(uint32_t y=0;y<H;y++)for(uint32_t x=0;x<W;x++){auto q=pixels+4*(y*W+x);if(q[0]+q[1]+q[2]>30){low=std::min(low,int(x));high=std::max(high,int(x));}}return std::pair{low,high};};
+    const auto previousSpan=span();
+    const float stagingH=std::cbrt(4.19f/N)*1.3f;
+    auto frame=frameApproach(earth.radius,theia.radius,scene.separation,params.massRatio,stagingH);
+    render(0,true,true,N,frame.distance,.8f*stagingH,0,"fitted-surface.ppm",0,0,.08f,.17f,frame.targetX);
+    auto fittedSpan=span();
+    std::cout<<"Fit center "<<frame.targetX<<", distance "<<frame.distance<<", horizontal span "<<previousSpan.second-previousSpan.first<<" -> "<<fittedSpan.second-fittedSpan.first<<std::endl;
+    assert(fittedSpan.second-fittedSpan.first>1.2*(previousSpan.second-previousSpan.first));
+    assert(fittedSpan.first>int(W*.05)&&fittedSpan.second<int(W*.95));
     auto forecast=predictApproach(scene.particles,earth.radius,theia.radius);
     assert(forecast.hits&&forecast.segments.size()>0&&forecast.segments.size()<256);
     std::memcpy(guideBuffer.data,forecast.segments.data(),forecast.segments.size()*sizeof(PreviewSegment));
     render(0,true,true,N,7.8f,.8f*.1f,0,"approach-forecast.ppm",uint32_t(forecast.segments.size()));
+    render(0,true,true,N,frame.distance,.8f*stagingH,0,"fitted-forecast.ppm",uint32_t(forecast.segments.size()),0,.08f,.17f,frame.targetX,.45f);
     uint32_t cyan=0,amber=0;
     for(uint32_t i=0;i<W*H;i++){auto q=pixels+4*i;cyan+=q[0]<90&&q[1]>170&&q[2]>180;amber+=q[0]>235&&q[1]>145&&q[1]<180&&q[2]<75;}
     std::cout<<"Approach overlay pixels: "<<cyan<<" cyan, "<<amber<<" amber\n";

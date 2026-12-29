@@ -22,7 +22,7 @@ void main(){
         // A later endpoint may contain a shock that has not happened at the
         // viewed time. Never interpolate a shock timestamp or invent its heat.
         if(showShock&&next.lastShockTime>=0.&&next.lastShockTime<=pc.effect.x&&next.lastShockTime>q.lastShockTime){q.lastShockTime=next.lastShockTime;q.shockHeat=next.shockHeat;}}
-    vec3 x=q.pos.xyz; float yaw=pc.cam.x,pitch=pc.cam.y;
+    vec3 x=q.pos.xyz-vec3(pc.effect.w,0.,0.); float yaw=pc.cam.x,pitch=pc.cam.y;
     float cy=cos(yaw),sy=sin(yaw),ct=cos(pitch),st=sin(pitch);
     vec3 r=vec3(cy,0.,-sy), up=vec3(sy*st,ct,cy*st), f=vec3(sy*ct,-st,cy*ct);
     float z=pc.cam.z-dot(x,f);float asp=pc.cam.w;
@@ -31,7 +31,7 @@ void main(){
     float size=pc.opts.x*1.25;
     // A sphere occupies its measured volume, with bounded visual overlap between samples.
     if(pc.opts.w>0.5)size=clamp(1.65*pow(max(q.pos.w/(4.1887902*max(q.therm.x,1e-9)),1e-15),1./3.),.18*size,2.2*size);
-    shape=vec3(z,size,pc.opts.w);clipDepth=cut?pc.cam.z:-1.;
+    shape=vec3(z,size,pc.opts.w);clipDepth=cut?pc.cam.z+pc.effect.w*f.x:-1.;
     // Preserve the horizontal field on a narrow cover screen rather than cropping the impactor.
     float projection=1.85*min(asp,1.);
     vec2 pos=vec2(dot(x,r)/asp,dot(x,up))*projection/max(z,.1);

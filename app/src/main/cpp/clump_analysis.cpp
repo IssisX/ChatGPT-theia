@@ -155,13 +155,13 @@ std::vector<ClumpMarker> projectClumpMarkers(const ClumpReport& report,std::span
         else if(!visible[j]){
             const float r0=pc.radius;float radius=r0;
             if(pc.surface){double rho=endpoint.empty()?first[i].therm.x:std::lerp(first[i].therm.x,endpoint[i].therm.x,blend);radius=std::clamp(float(1.65*std::cbrt(std::max(m/(4.1887902*std::max(rho,1e-9)),1e-15))),.18f*r0,2.2f*r0);}
-            const double depth=pc.zoom-(x*sy*ct-y*st+z*cy*ct);visible[j]=depth+radius>=pc.zoom;
+            const double depth=pc.zoom-((x-pc.targetX)*sy*ct-y*st+z*cy*ct);visible[j]=depth+radius>=pc.zoom+pc.targetX*sy*ct;
         }
     }
     double projection=1.85*std::min(double(pc.aspect),1.);std::vector<ClumpMarker> out;
     for(size_t j=0;j<std::min(report.clumps.size(),limit);j++){
         if(mass[j]<=0||!visible[j])continue;double x=center[j][0]/mass[j],y=center[j][1]/mass[j],z=center[j][2]/mass[j];
-        double depth=pc.zoom-(x*sy*ct-y*st+z*cy*ct);if(depth<.15)continue;
+        x-=pc.targetX;double depth=pc.zoom-(x*sy*ct-y*st+z*cy*ct);if(depth<.15)continue;
         double u=.5+.5*projection*(x*cy-z*sy)/(depth*pc.aspect),v=.5+.5*projection*(x*sy*st+y*ct+z*cy*st)/depth;
         if(u<.03||u>.97||v<.09||v>.94)continue;
         const auto& c=report.clumps[j];uint32_t kind=j==0?(c.fromEarth>=c.fromTheia?0u:4u):report.time==0&&c.fromTheia>c.fromEarth?1u:c.moonCandidate?2u:3u;
